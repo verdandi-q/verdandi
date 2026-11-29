@@ -2018,8 +2018,9 @@ impl Driver {
     }
 
     fn found(&mut self) -> Result<()> {
-        let raft = Control::found(self.me).map_err(Error::other)?;
+        let mut raft = Control::found(self.me).map_err(Error::other)?;
         let saved = raft.save().map_err(Error::other)?;
+        raft.campaign().map_err(Error::other)?;
         put(&self.part("control"), &SavedFile::new(&saved)?)?;
         self.node.raft = raft;
         self.node.saved = Arc::new(saved);

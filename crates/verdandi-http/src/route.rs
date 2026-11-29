@@ -238,3 +238,23 @@ impl Route {
         (all.into_iter().take(limit).collect(), missing)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hop_token_names_one_target_and_one_request() {
+        let first = fingerprint("GET", "/s/orders");
+        let token = format!("{HOP_PREFIX}7:{first:016x}");
+        assert_eq!(parse_hop(&token), Some((7, first)));
+        let other = fingerprint("GET", "/s/other");
+        assert_ne!(first, other);
+        assert_eq!(
+            parse_hop(&format!("{HOP_PREFIX}8:{first:016x}")),
+            Some((8, first))
+        );
+        assert_eq!(parse_hop("hop"), None);
+        assert_eq!(parse_hop("hop:7"), None);
+    }
+}

@@ -6,7 +6,8 @@ use raft::eraftpb::{
 };
 use raft::util::limit_size;
 use raft::{
-    Config, GetEntriesContext, RaftState, RawNode, SnapshotStatus, StateRole, Storage, StorageError,
+    Config, GetEntriesContext, ProgressState, RaftState, RawNode, SnapshotStatus, StateRole,
+    Storage, StorageError,
 };
 
 use verdandi_core::cluster::controller::{Floor, START};
@@ -646,36 +647,8 @@ impl Control {
                 .is_some_and(|p| p.matched >= self.node.raft.raft_log.committed)
     }
 
-    pub fn dbg_progress(&self) -> String {
-        if !self.is_leader() {
-            return format!(
-                "follower term={} last={} commit={} first={} lead={}",
-                self.node.raft.term,
-                self.node.raft.raft_log.last_index(),
-                self.node.raft.raft_log.committed,
-                self.node.raft.raft_log.first_index(),
-                self.node.raft.leader_id
-            );
-        }
-        let mut s = format!(
-            "term={} last={} commit={} first={} ",
-            self.node.raft.term,
-            self.node.raft.raft_log.last_index(),
-            self.node.raft.raft_log.committed,
-            self.node.raft.raft_log.first_index()
-        );
-        for (id, p) in self.node.raft.prs().iter() {
-            s += &format!(
-                "[{} {:?} m={} n={} paused={} pend={}] ",
-                id,
-                p.state,
-                p.matched,
-                p.next_idx,
-                p.is_paused(),
-                p.pending_snapshot
-            );
-        }
-        s
+    pub fn campaign(&mut self) -> raft::Result<()> {
+        self.node.campaign()
     }
 
     pub fn pending_conf(&self) -> bool {
@@ -684,6 +657,26 @@ impl Control {
 
     pub fn tick(&mut self) {
         self.node.tick();
+        if !self.is_leader() {
+            return;
+        }
+        let last = self.node.raft.raft_log.last_index();
+        let stalled: Vec<u64> = self
+            .node
+            .raft
+            .prs()
+            .iter()
+            .filter(|(_, p)| {
+                p.state == ProgressState::Probe && p.paused && p.recent_active && p.matched < last
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in stalled {
+            if let Some(progress) = self.node.raft.mut_prs().get_mut(id) {
+                progress.resume();
+            }
+            self.node.raft.send_append(id);
+        }
     }
 
     pub fn step(&mut self, message: Message) -> raft::Result<()> {
@@ -1370,6 +1363,26 @@ mod tests {
                 .store()
                 .snapshot_index()
                 > 0
+        );
+    }
+
+    #[test]
+    fn a_follower_that_lost_an_append_gets_it_again_on_the_next_tick() {
+        let mut sim = Sim::cluster(7, 3);
+        let leader = sim.leader().unwrap();
+        let follower = (1..=3).find(|id| *id != leader).unwrap();
+        let ctl = sim.ctl(leader).unwrap();
+        let progress = ctl.node.raft.mut_prs().get_mut(follower).unwrap();
+        progress.become_probe();
+        progress.pause();
+        progress.recent_active = true;
+        ctl.propose(&holders(500, 1)).unwrap();
+        ctl.drain().unwrap();
+        ctl.tick();
+        let sent = ctl.drain().unwrap();
+        assert!(
+            sent.iter()
+                .any(|m| m.to == follower && m.get_msg_type() == MessageType::MsgAppend)
         );
     }
 

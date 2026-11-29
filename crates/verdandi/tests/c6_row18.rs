@@ -101,7 +101,7 @@ async fn ten_losses_in_five_minutes_raise_the_ack_count_within_one_sample() {
     let kill = kills.get(at_kills.saturating_sub(1)).copied().unwrap_or(0);
     assert!(
         t.saturating_sub(kill) <= SAMPLE_MS / 1000 + 2,
-        "rise {t} s came {} s after loss {count}",
+        "rise {t} s came {} s after loss {at_kills}",
         t.saturating_sub(kill)
     );
     eprintln!("C6 ROW18 gap: the fall after the 6 h quiet period has no hook and is not checked");

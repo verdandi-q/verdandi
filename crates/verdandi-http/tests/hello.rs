@@ -101,6 +101,21 @@ async fn a_stale_future_foreign_or_large_hello_is_refused() {
 }
 
 #[tokio::test]
+async fn the_status_route_needs_the_cluster_key() {
+    let url = start(Some(cluster())).await;
+    let open = reqwest::get(format!("{url}/s/_vd.status")).await.unwrap();
+    assert_eq!(open.status(), StatusCode::UNAUTHORIZED);
+    let key = String::from_utf8(KEY.to_vec()).unwrap();
+    let closed = reqwest::Client::new()
+        .get(format!("{url}/s/_vd.status"))
+        .bearer_auth(key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(closed.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn open_mode_has_no_hello_route_and_no_status() {
     let url = start(None).await;
     assert_eq!(

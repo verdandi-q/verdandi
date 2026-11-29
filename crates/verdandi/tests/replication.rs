@@ -375,6 +375,7 @@ async fn repair_copies_a_segment_with_its_bytes_to_a_new_holder() {
         loop {
             match leased(&a.handle).await {
                 Some((r, got)) if got.len() == 11 => return (r, got),
+                Some((_, got)) => { eprintln!("DBGL got {} {:?}", got.len(), got.iter().map(|g| g.0.clone()).collect::<Vec<_>>()); sleep(Duration::from_millis(200)).await }
                 _ => sleep(Duration::from_millis(200)).await,
             }
         }

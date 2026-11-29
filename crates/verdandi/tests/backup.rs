@@ -274,7 +274,7 @@ async fn a_single_node_uploads_open_blocks_and_restores_them() {
     std::fs::create_dir_all(&store).unwrap();
     std::fs::create_dir_all(&bucket).unwrap();
     let clock = TestClock::new(1_000);
-    let (handle, engine) =
+    let (engine, handle) =
         Engine::open(RealFs, &store, Arc::new(clock.clone()), Box::new(OsRandom))
             .await
             .unwrap();

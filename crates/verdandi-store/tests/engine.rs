@@ -2668,6 +2668,42 @@ fn a_replica_block_gives_the_same_messages_and_addresses_and_survives_a_restart(
 }
 
 #[test]
+fn a_restarted_replica_accepts_the_next_block() {
+    let rt = runtime();
+    let clock = TestClock::new(1_000);
+    let (fs_a, fs_b) = (FaultFs::new(87, 1 << 40), FaultFs::new(88, 1 << 40));
+    let a = boot(&rt, &fs_a, Path::new(DATA), &clock);
+    let mut hook = rt.block_on(a.handle.subscribe()).expect("subscribe");
+    publish(&rt, &a, "s", &[b"one"]);
+    publish(&rt, &a, "s", &[b"two"]);
+    publish(&rt, &a, "s", &[b"three"]);
+    let mut committed = Vec::new();
+    while let Ok(block) = hook.try_recv() {
+        committed.push(block);
+    }
+    assert_eq!(committed.len(), 3);
+    let segment = committed[0].0;
+    let b = boot(&rt, &fs_b, Path::new(DATA), &clock);
+    let (id, offset, bytes) = committed[0].clone();
+    rt.block_on(b.handle.replicate(id, offset, bytes))
+        .expect("the first block");
+    stop(&rt, b).expect("stop b");
+    let b = boot(&rt, &fs_b, Path::new(DATA), &clock);
+    let (id, offset, bytes) = committed[1].clone();
+    rt.block_on(b.handle.replicate(id, offset, bytes))
+        .expect("the next block after a restart");
+    assert_eq!(
+        scanned(&rt, &b)
+            .into_iter()
+            .filter(|(_, address)| address.segment == segment)
+            .count(),
+        2
+    );
+    stop(&rt, b).expect("stop b");
+    stop(&rt, a).expect("stop a");
+}
+
+#[test]
 fn a_replica_is_sealed_when_it_leaves_the_open_foreign_set() {
     let rt = runtime();
     let clock = TestClock::new(1_000);

@@ -24,6 +24,23 @@ The chart makes a StatefulSet with 3 pods. The pods spread over zones.
 The value `zoneSpread.whenUnsatisfiable` is `ScheduleAnyway` by default. With fewer than 3 zones, the pods still start, but two pods can share a zone.
 Set `--set zoneSpread.whenUnsatisfiable=DoNotSchedule` only when the cluster has at least 3 zones. Then no zone holds two pods. With fewer zones, the extra pods stay pending.
 
+## Test a rolling deploy on kind
+
+M0 row 9: a rolling deploy of 6 nodes loses no message and does not roll back. Run it from the repository root:
+
+    cargo test -p verdandi --test kind_row09 -- --ignored --nocapture
+
+The test needs Docker, Helm and kubectl. It uses `kind` from `target/tools/kind`, from the PATH, or it downloads it into `target/tools/`. It does these steps:
+
+1. Build the image and load it into a kind cluster with 6 workers.
+2. Install the chart with 6 replicas and one volume per pod.
+3. Publish under load through a NodePort service.
+4. Run `helm upgrade` with a new image tag, and wait for every pod to be ready.
+5. Stop the load. Read the stream back. Every acked message must have the same body.
+6. Check the rollout, the pod images, the restart count (at most 1) and the Helm history (no rollback).
+
+Set `ROW09_DATA_GB` (default 1) for the volume size per node. The row text says 20 GB. The test prints the scaled value. The kind volume class does not enforce the size. Set `ROW09_KEEP=1` to keep the cluster. Set `ROW09_PORT` (default 30080) if that host port is busy. The files are in `deploy/kind/`.
+
 ## ECS and Fargate
 
 1. Store the key in AWS Secrets Manager.

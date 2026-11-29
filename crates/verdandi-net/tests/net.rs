@@ -117,6 +117,20 @@ async fn a_dial_that_reaches_the_wrong_id_is_dropped() {
 }
 
 #[tokio::test]
+async fn a_link_that_claims_a_known_id_from_another_address_is_refused() {
+    let (a, _ra) = node(1).await;
+    let (b, _rb) = node(2).await;
+    a.connect(2, "127.0.0.1:9");
+    b.connect(1, a.addr());
+    b.send(1, Msg::Lose(1), W);
+    sleep(Duration::from_millis(400)).await;
+    assert!(!a.linked(2));
+    a.connect(2, b.addr());
+    b.send(1, Msg::Lose(2), W);
+    until("the link comes back at the known address", || a.linked(2)).await;
+}
+
+#[tokio::test]
 async fn simultaneous_dials_lose_no_frame() {
     for _ in 0..5 {
         let (a, mut ra) = node(1).await;

@@ -59,11 +59,12 @@ async fn publisher(
         }
         match ids {
             Some(ids) => {
-                let mut acked = acked.lock().unwrap();
-                for id in ids.iter().filter_map(Value::as_str) {
-                    acked.insert(id.to_owned(), value.clone());
+                {
+                    let mut map = acked.lock().unwrap();
+                    for id in ids.iter().filter_map(Value::as_str) {
+                        map.insert(id.to_owned(), value.clone());
+                    }
                 }
-                drop(acked);
                 sleep(Duration::from_millis(20)).await;
             }
             None => {

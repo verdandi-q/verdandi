@@ -2562,12 +2562,12 @@ fn cuts_with_frame_loss_seed_26_never_redelivers_after_a_stale_holder_joins_the_
 }
 
 #[test]
-fn cuts_with_frame_loss_seed_53_resends_a_lost_snapshot() {
+fn cuts_with_frame_loss_seed_53_resends_a_stalled_append() {
     cut_run(53, 0.2, 0.0, CUTS_LOSS_BOUND_MS);
 }
 
 #[test]
-fn cuts_with_frame_loss_seeds_15_and_32_resend_a_lost_snapshot() {
+fn cuts_with_frame_loss_seeds_15_and_32_resend_a_stalled_append() {
     cut_run(15, 0.2, 0.0, CUTS_LOSS_BOUND_MS);
     cut_run(32, 0.2, 0.0, CUTS_LOSS_BOUND_MS);
 }

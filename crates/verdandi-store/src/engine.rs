@@ -17,7 +17,8 @@ use verdandi_core::{
 };
 
 use crate::block::{
-    BLOCK_HEADER_LEN, BlockHeader, FILE_HEADER_LEN, FileHeader, FileKind, MAX_BLOCK, SEGMENT_BYTES,
+    BLOCK_HEADER_LEN, BlockHeader, FILE_HEADER_LEN, FileHeader, FileKind, MAX_BLOCK, PAGE,
+    SEGMENT_BYTES,
     align, decode_bytes, encode_block,
 };
 use crate::compaction::{Compactor, Job, Keep, Output, Report, Scanned};
@@ -1563,7 +1564,13 @@ impl<F: Fs + Clone> Engine<F> {
         if !self.replicas.contains_key(&segment) {
             match self.fs.open(&path) {
                 Ok(file) => match file.size() {
-                    Ok(end) => {
+                    Ok(_) => {
+                        let end = self
+                            .index
+                            .runs(segment)
+                            .map(|(_, run)| run.offset + u64::from(run.len))
+                            .max()
+                            .unwrap_or(PAGE);
                         let file: Arc<dyn FsFile> = Arc::new(file);
                         self.replicas.insert(segment, Replica { file, end });
                     }
