@@ -2,6 +2,9 @@ use verdandi_core::ids::SegmentId;
 
 pub const VERSION: u16 = 1;
 pub const PAGE: u64 = 4096;
+#[cfg(feature = "small-segments")]
+pub const SEGMENT_BYTES: u64 = 1 << 20;
+#[cfg(not(feature = "small-segments"))]
 pub const SEGMENT_BYTES: u64 = 64 << 20;
 pub const MAX_BLOCK: usize = 32 << 20;
 pub const FILE_HEADER_LEN: usize = 19;

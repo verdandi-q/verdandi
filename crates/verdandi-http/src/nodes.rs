@@ -39,10 +39,6 @@ pub enum Reply {
 
 pub type Ask = Box<dyn Fn(Op) -> oneshot::Receiver<Reply> + Send + Sync>;
 
-fn same(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |sum, (x, y)| sum | (x ^ y)) == 0
-}
-
 fn unauthorised() -> Fail {
     Fail::new(
         StatusCode::UNAUTHORIZED,
@@ -76,11 +72,7 @@ async fn ask(cluster: &Cluster, op: Op) -> Result<Reply, Fail> {
 
 fn gate(cluster: &Arc<Cluster>, headers: &HeaderMap, hop_ok: bool) -> Result<Option<Route>, Fail> {
     let route = Route::of(Some(Extension(cluster.clone())), headers)?;
-    let bearer = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .is_some_and(|token| same(token.as_bytes(), &cluster.key));
+    let bearer = crate::hello::bearer_ok(cluster, headers);
     let hop = hop_ok && route.as_ref().is_some_and(|r| r.hop);
     if bearer || hop {
         Ok(route)

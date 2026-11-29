@@ -29,7 +29,7 @@ fn tempdir() -> TempDir {
     tempdir_in(root).unwrap()
 }
 
-fn fake(spot: Arc<AtomicBool>) -> String {
+fn fake(path: &'static str, notice: &'static str, raised: Arc<AtomicBool>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
@@ -51,8 +51,8 @@ fn fake(spot: Arc<AtomicBool>) -> String {
                 Some("m7g.large")
             } else if line.contains("/instance-life-cycle") {
                 Some("spot")
-            } else if line.contains("spot/instance-action") && spot.load(Relaxed) {
-                Some("{\"action\":\"terminate\"}")
+            } else if line.contains(path) && raised.load(Relaxed) {
+                Some(notice)
             } else if line.contains("target-lifecycle-state") {
                 Some("InService")
             } else {
@@ -119,10 +119,12 @@ async fn take(handle: &Handle) -> bool {
     matches!(handle.take(take).await, Ok(Taken::Leased { .. }))
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
-async fn a_spot_notice_starts_the_copy_away_while_the_node_serves() {
-    let spot = Arc::new(AtomicBool::new(false));
-    let url = fake(spot.clone());
+async fn a_notice_starts_the_copy_away_while_the_node_serves(
+    path: &'static str,
+    notice: &'static str,
+) {
+    let raised = Arc::new(AtomicBool::new(false));
+    let url = fake(path, notice, raised.clone());
     let dirs = [tempdir(), tempdir(), tempdir()];
     let off = "http://127.0.0.1:1";
     let a = member(Vec::new(), true, dirs[0].path(), &url).await;
@@ -163,7 +165,7 @@ async fn a_spot_notice_starts_the_copy_away_while_the_node_serves() {
     .expect("the writer leads the segment");
     sleep(Duration::from_secs(10)).await;
     assert!(b.runner.leaders().contains(&a.runner.id()));
-    spot.store(true, Relaxed);
+    raised.store(true, Relaxed);
     timeout(BOUND, async {
         while b.runner.leaders().contains(&a.runner.id()) {
             sleep(Duration::from_millis(200)).await;
@@ -178,4 +180,31 @@ async fn a_spot_notice_starts_the_copy_away_while_the_node_serves() {
         drop(m.runner);
     }
     drop(dirs);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_spot_notice_starts_the_copy_away_while_the_node_serves() {
+    a_notice_starts_the_copy_away_while_the_node_serves(
+        "spot/instance-action",
+        "{\"action\":\"terminate\"}",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_rebalance_recommendation_starts_the_copy_away_while_the_node_serves() {
+    a_notice_starts_the_copy_away_while_the_node_serves(
+        "events/recommendations/rebalance",
+        "{\"noticeTime\":\"2026-11-20T10:00:00Z\"}",
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_lifecycle_termination_starts_the_copy_away_while_the_node_serves() {
+    a_notice_starts_the_copy_away_while_the_node_serves(
+        "autoscaling/target-lifecycle-state",
+        "Terminated",
+    )
+    .await;
 }

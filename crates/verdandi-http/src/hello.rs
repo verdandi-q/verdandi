@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::Extension;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use verdandi_net::{Hello, open};
 
@@ -124,6 +124,22 @@ fn refuse(status: StatusCode, why: &'static str) -> Fail {
     Fail::new(status, why, "send a fresh sealed hello")
 }
 
+pub(crate) fn bearer_ok(cluster: &Cluster, headers: &HeaderMap) -> bool {
+    let Some(token) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    else {
+        return false;
+    };
+    let (a, b) = (token.as_bytes(), cluster.key.as_slice());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        diff |= usize::from(a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0));
+    }
+    diff == 0
+}
+
 pub async fn hello(
     Extension(cluster): Extension<Arc<Cluster>>,
     body: Bytes,
@@ -135,7 +151,7 @@ pub async fn hello(
             "the hello is a repeat, or too many hellos came",
         ));
     }
-    if hello.addr == HOP_ADDR {
+    if hello.addr == HOP_ADDR || hello.addr.starts_with("hop:") {
         return Err(refuse(StatusCode::BAD_REQUEST, "the hello is not valid"));
     }
     let reply = (cluster.hello)(hello);
@@ -145,8 +161,17 @@ pub async fn hello(
     Ok(reply)
 }
 
-pub async fn status(Extension(cluster): Extension<Arc<Cluster>>) -> String {
-    (cluster.status)()
+pub async fn status(
+    Extension(cluster): Extension<Arc<Cluster>>,
+    headers: HeaderMap,
+) -> Result<String, Fail> {
+    if !bearer_ok(&cluster, &headers) {
+        return Err(refuse(
+            StatusCode::UNAUTHORIZED,
+            "the cluster key is missing or wrong",
+        ));
+    }
+    Ok((cluster.status)())
 }
 
 #[cfg(test)]

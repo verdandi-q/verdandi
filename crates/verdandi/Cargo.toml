@@ -28,6 +28,8 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 [features]
 next-format = []
 slow-repair = ["verdandi-core/slow-repair"]
+short-horizon = ["verdandi-core/short-horizon"]
+small-segments = ["verdandi-store/small-segments"]
 
 [[test]]
 name = "cluster"

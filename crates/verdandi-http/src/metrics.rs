@@ -34,12 +34,7 @@ pub async fn metrics(
 ) -> Result<Response, Fail> {
     let handle = ready(&node)?;
     let status = handle.status().await?;
-    let mut rows = Vec::new();
-    for (name, _) in &status.groups {
-        if let Some(stats) = handle.group_stats(name.clone()).await? {
-            rows.push((name, stats));
-        }
-    }
+    let rows = handle.all_group_stats().await?;
     let mut out = String::new();
     let per_group: [Series; 5] = [
         ("verdandi_group_pending", "Messages waiting", |s, _| {

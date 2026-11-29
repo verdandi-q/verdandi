@@ -1,10 +1,10 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use reqwest::{Client, StatusCode};
@@ -495,6 +495,7 @@ fn spawn_node(dir: &Path, url: &str, ip: &str) -> Running {
 async fn status(http: &Client, ip: &str) -> Option<(u64, Option<u64>, BTreeSet<u64>)> {
     let reply = http
         .get(format!("http://{ip}:8080/s/_vd.status"))
+        .bearer_auth(KEY)
         .timeout(Duration::from_secs(2))
         .send()
         .await
@@ -578,4 +579,66 @@ fn three_processes_form_one_cluster_and_one_leaves_on_sigterm() {
         }
         Some(())
     }));
+}
+
+fn forward(target: Arc<Mutex<SocketAddr>>) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("forwarder");
+    let url = format!(
+        "http://{}",
+        listener.local_addr().expect("forwarder address")
+    );
+    std::thread::spawn(move || {
+        for mut from in listener.incoming().flatten() {
+            let to = *target.lock().unwrap();
+            let Ok(mut onward) = TcpStream::connect(to) else {
+                continue;
+            };
+            let (mut up, mut down) = (
+                from.try_clone().expect("clone"),
+                onward.try_clone().expect("clone"),
+            );
+            std::thread::spawn(move || std::io::copy(&mut up, &mut down).ok());
+            std::thread::spawn(move || std::io::copy(&mut onward, &mut from).ok());
+        }
+    });
+    url
+}
+
+#[test]
+fn a_node_that_loses_to_another_cluster_exits_1_and_the_winner_keeps_running() {
+    let _port = port();
+    let rt = runtime();
+    let dirs = [scratch(), scratch()];
+    let ips = ["127.0.0.1", "127.0.0.2"];
+    let targets: Vec<_> = ips
+        .iter()
+        .map(|ip| Arc::new(Mutex::new(format!("{ip}:8080").parse().expect("address"))))
+        .collect();
+    let mut nodes: Vec<Running> = (0..2)
+        .map(|i| spawn_node(dirs[i].path(), &forward(targets[i].clone()), ips[i]))
+        .collect();
+    let client = Client::new();
+    let both = rt.block_on(until("each node founds its own cluster", 150, async || {
+        let mut all = Vec::new();
+        for ip in &ips {
+            let (id, leader, members) = status(&client, ip).await?;
+            (leader == Some(id) && members == BTreeSet::from([id])).then_some(id)?;
+            all.push(id);
+        }
+        Some(all)
+    }));
+    let loser = usize::from(both[1] > both[0]);
+    *targets[loser].lock().unwrap() = format!("{}:8080", ips[1 - loser]).parse().expect("address");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let exit = loop {
+        if let Some(status) = nodes[loser].0.try_wait().expect("try wait") {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "the loser did not exit");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(exit.code(), Some(1), "{exit}");
+    assert!(nodes[1 - loser].0.try_wait().expect("try wait").is_none());
+    let log = std::fs::read_to_string(dirs[loser].path().join("stderr.log")).expect("stderr log");
+    assert!(log.contains("the cluster runner stopped"), "{log}");
 }

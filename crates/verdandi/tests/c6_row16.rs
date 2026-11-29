@@ -19,6 +19,9 @@ async fn control_with_no_node_away_a_settled_message_does_not_return() {
 }
 
 async fn settled_stay_settled(cut: bool) {
+    if cut && !cfg!(feature = "short-horizon") {
+        panic!("run with --features short-horizon");
+    }
     let run = Instant::now();
     let mut c = Cluster::new("row16", 6, false).await;
     c.start_staged().await;
@@ -30,7 +33,7 @@ async fn settled_stay_settled(cut: bool) {
         c.nodes[5].kill9();
     }
     let load = Load::start(&c, 4, 2, 0, 10);
-    sleep(Duration::from_secs(30)).await;
+    sleep(Duration::from_secs(20)).await;
     let away = load.stop().await;
     let first = rec.settled.clone();
     rec.acked.extend(away.acked);

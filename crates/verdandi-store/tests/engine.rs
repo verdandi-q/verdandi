@@ -20,7 +20,8 @@ use verdandi_core::retention::RETAIN_MS;
 use verdandi_core::{Generation, PROVISIONAL_MS, Reason, Record, Timing, WaiterId, nth_id};
 use verdandi_sim::fault_fs::{Crash, FaultFile, FaultFs};
 use verdandi_store::block::{
-    BLOCK_HEADER_LEN, FILE_HEADER_LEN, MAX_BLOCK, PAGE, SEGMENT_BYTES, decode_bytes, encode_block,
+    BLOCK_HEADER_LEN, FILE_HEADER_LEN, MAX_BLOCK, PAGE, SEGMENT_BYTES, align, decode_bytes,
+    encode_block,
 };
 use verdandi_store::engine::{
     BULK, DEAD_PER_PASS, Delivery, Engine, Error, Handle, IDLE_SEAL_MS, Key, NewMessage, OsRandom,
@@ -2667,6 +2668,30 @@ fn a_replica_block_gives_the_same_messages_and_addresses_and_survives_a_restart(
 }
 
 #[test]
+fn a_replica_is_sealed_when_it_leaves_the_open_foreign_set() {
+    let rt = runtime();
+    let clock = TestClock::new(1_000);
+    let (fs_a, fs_b) = (FaultFs::new(85, 1 << 40), FaultFs::new(86, 1 << 40));
+    let a = boot(&rt, &fs_a, Path::new(DATA), &clock);
+    let mut hook = rt.block_on(a.handle.subscribe()).expect("subscribe");
+    publish(&rt, &a, "s", &[b"remote"]);
+    let segment = scanned(&rt, &a)[0].1.segment;
+    let b = boot(&rt, &fs_b, Path::new(DATA), &clock);
+    rt.block_on(b.handle.open_foreign(BTreeSet::from([segment])))
+        .expect("open");
+    while let Ok((id, offset, bytes)) = hook.try_recv() {
+        rt.block_on(b.handle.replicate(id, offset, bytes))
+            .expect("replicate");
+    }
+    assert_eq!(rt.block_on(b.handle.sealed()), Ok(Vec::new()));
+    rt.block_on(b.handle.open_foreign(BTreeSet::new()))
+        .expect("open");
+    assert_eq!(rt.block_on(b.handle.sealed()), Ok(vec![segment]));
+    stop(&rt, b).expect("stop b");
+    stop(&rt, a).expect("stop a");
+}
+
+#[test]
 fn a_replica_segment_is_taken_only_while_led_and_a_lost_lease_comes_back() {
     let rt = runtime();
     let clock = TestClock::new(1_000);
@@ -2786,5 +2811,141 @@ fn a_replicate_offset_near_the_end_of_u64_is_refused() {
     assert!(matches!(refused, Err(Error::Unreadable(_))), "{refused:?}");
     assert_eq!(publish(&rt, &b, "s", &[b"y"]).len(), 1);
     stop(&rt, b).expect("stop b");
+    stop(&rt, a).expect("stop a");
+}
+
+fn stalls_runtime() -> Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime")
+}
+
+#[test]
+fn a_replica_fsync_does_not_stall_the_engine() {
+    let rt = stalls_runtime();
+    let clock = TestClock::new(1_000);
+    let (fs_a, fs_b) = (FaultFs::new(200, 1 << 40), FaultFs::new(201, 1 << 40));
+    let a = boot(&rt, &fs_a, Path::new(DATA), &clock);
+    let mut hook = rt.block_on(a.handle.subscribe()).expect("subscribe");
+    publish(&rt, &a, "s", &[b"x"]);
+    let (segment, offset, bytes) = hook.try_recv().expect("block");
+    let b = boot(&rt, &fs_b, Path::new(DATA), &clock);
+    let probe = rt.block_on(async {
+        fs_b.hold_syncs();
+        let handle = b.handle.clone();
+        let replica = tokio::spawn(async move { handle.replicate(segment, offset, bytes).await });
+        until_sync_held(&fs_b).await;
+        let probe = tokio::time::timeout(Duration::from_secs(5), b.handle.status()).await;
+        fs_b.release_syncs();
+        replica.await.expect("join").expect("replicate");
+        probe
+    });
+    assert!(probe.is_ok(), "the engine stalled during a replica fsync");
+    assert_eq!(scanned(&rt, &b).len(), 1);
+    stop(&rt, b).expect("stop b");
+    stop(&rt, a).expect("stop a");
+}
+
+#[test]
+fn a_replicated_block_carries_its_damage_controls() {
+    let rt = runtime();
+    std::fs::create_dir_all(env!("CARGO_TARGET_TMPDIR")).expect("target tmp dir");
+    let tmp = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("temp dir");
+    let clock = TestClock::new(1_000);
+    let a = boot(&rt, &RealFs, tmp.path(), &clock);
+    let mut hook = rt.block_on(a.handle.subscribe()).expect("subscribe");
+    publish(&rt, &a, "s", &[b"one", b"two"]);
+    let (_, handed) = leased(rt.block_on(a.handle.take(take("g", "s", 10))));
+    let location = handed[0].location.clone().expect("location");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(tmp.path().join(segment_file_name(location.start.segment)))
+        .expect("open");
+    let at = location.run.offset + u64::from(location.run.len) - 1;
+    let mut byte = [0];
+    file.read_exact_at(&mut byte, at).expect("read");
+    file.write_all_at(&[byte[0] ^ 0x40], at).expect("flip");
+    assert_eq!(
+        rt.block_on(a.handle.read(&handed)).expect("read"),
+        [None, None]
+    );
+    publish(&rt, &a, "barrier", &[b"b"]);
+    let (damage, _) = rt.block_on(a.handle.damage()).expect("damage");
+    assert!(!damage.is_empty());
+    let fs_b = FaultFs::new(202, 1 << 40);
+    let b = boot(&rt, &fs_b, Path::new(DATA), &clock);
+    while let Ok((segment, offset, bytes)) = hook.try_recv() {
+        rt.block_on(b.handle.replicate(segment, offset, bytes))
+            .expect("replicate");
+    }
+    let (copied, _) = rt.block_on(b.handle.damage()).expect("damage");
+    assert_eq!(copied, damage);
+    stop(&rt, b).expect("stop b");
+    stop(&rt, a).expect("stop a");
+}
+
+#[test]
+fn a_stale_early_confirm_does_not_push_out_a_fresh_one() {
+    let rt = runtime();
+    let clock = TestClock::new(1_000);
+    let fs = FaultFs::new(203, 1 << 40);
+    let a = boot(&rt, &fs, Path::new(DATA), &clock);
+    let mut hook = rt.block_on(a.handle.subscribe_held()).expect("subscribe");
+    rt.block_on(async {
+        let handle = a.handle.clone();
+        let first =
+            tokio::spawn(async move { handle.publish(vec![message("s", b"x")], None).await });
+        let (segment, offset, bytes) = hook.recv().await.expect("hook");
+        a.handle.confirm(segment, offset, 2).await.expect("confirm");
+        first.await.expect("join").expect("published");
+        let next = align(offset + bytes.len() as u64);
+        let far = SegmentId {
+            incarnation: u64::MAX,
+            seq: 0,
+        };
+        for n in 0..1024 {
+            a.handle.confirm(far, n, 2).await.expect("confirm");
+        }
+        clock.advance(11_000);
+        a.handle.confirm(segment, next, 2).await.expect("confirm");
+        a.handle.confirm(far, 5_000, 2).await.expect("confirm");
+        let handle = a.handle.clone();
+        let second =
+            tokio::spawn(async move { handle.publish(vec![message("s", b"y")], None).await });
+        let landed = hook.recv().await.expect("hook");
+        assert_eq!((landed.0, landed.1), (segment, next));
+        let done = tokio::time::timeout(Duration::from_secs(5), second)
+            .await
+            .expect("the publish hung: a stale confirm evicted the fresh one")
+            .expect("join");
+        assert_eq!(done.expect("published").copies, 2);
+    });
+    stop(&rt, a).expect("stop a");
+}
+
+#[test]
+fn all_group_stats_matches_the_stats_of_each_group() {
+    let rt = runtime();
+    let clock = TestClock::new(1_000);
+    let fs = FaultFs::new(204, 1 << 40);
+    let a = boot(&rt, &fs, Path::new(DATA), &clock);
+    publish(&rt, &a, "s", &[b"one", b"two", b"three"]);
+    let (_, got) = leased(rt.block_on(a.handle.take(take("g", "s", 1))));
+    assert_eq!(got.len(), 1);
+    let (_, got) = leased(rt.block_on(a.handle.take(take("h", "s", 10))));
+    assert_eq!(got.len(), 3);
+    let all = rt.block_on(a.handle.all_group_stats()).expect("all");
+    let names: Vec<&str> = all.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["g", "h"]);
+    for (name, stats) in &all {
+        let one = rt
+            .block_on(a.handle.group_stats(name.clone()))
+            .expect("stats")
+            .expect("group");
+        assert_eq!(*stats, one);
+    }
     stop(&rt, a).expect("stop a");
 }

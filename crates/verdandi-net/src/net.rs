@@ -16,6 +16,7 @@ use crate::{ClusterId, MAX_FRAME};
 
 const QUEUE: usize = 1024;
 const INBOUND: usize = 4096;
+const MAX_PEERS: usize = 256;
 const STEP: Duration = Duration::from_secs(5);
 const PING: Duration = Duration::from_secs(1);
 const RETRY_MIN: Duration = Duration::from_millis(100);
@@ -167,7 +168,9 @@ impl Net {
     }
 
     pub fn connect(&self, id: u64, addr: &str) {
-        *self.0.peer(id).addr.lock().unwrap() = Some(addr.to_owned());
+        if let Some(peer) = self.0.peer(id) {
+            *peer.addr.lock().unwrap() = Some(addr.to_owned());
+        }
     }
 
     pub fn dropped(&self) -> u64 {
@@ -258,12 +261,18 @@ impl Net {
         if id == self.0.me || self.0.is_blocked(id) {
             return false;
         }
-        let peer = self.0.peer(id);
+        let Some(peer) = self.0.peer(id) else {
+            return false;
+        };
         if !addr.is_empty() {
-            peer.addr
-                .lock()
-                .unwrap()
-                .get_or_insert_with(|| addr.to_owned());
+            let mut known = peer.addr.lock().unwrap();
+            if known
+                .as_ref()
+                .is_some_and(|known| !known.is_empty() && known != &addr)
+            {
+                return false;
+            }
+            known.get_or_insert_with(|| addr.to_owned());
         }
         let opener = if dialed { self.0.me } else { id };
         let low = self.0.me.min(id);
@@ -341,8 +350,12 @@ impl Net {
 }
 
 impl Inner {
-    fn peer(&self, id: u64) -> Arc<Peer> {
-        self.peers.lock().unwrap().entry(id).or_default().clone()
+    fn peer(&self, id: u64) -> Option<Arc<Peer>> {
+        let mut peers = self.peers.lock().unwrap();
+        if !peers.contains_key(&id) && peers.len() >= MAX_PEERS {
+            return None;
+        }
+        Some(peers.entry(id).or_default().clone())
     }
 
     fn linked_peer(&self, id: u64) -> Option<Arc<Peer>> {

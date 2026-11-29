@@ -8,7 +8,10 @@ pub const FAIL_MS: u64 = 3_000;
 pub const JOIN_MS: u64 = 10_000;
 pub const SAMPLE_MS: u64 = 5_000;
 pub const STOP_BUDGET_MS: u64 = 110_000;
+#[cfg(not(feature = "short-horizon"))]
 pub const TOMBSTONE_HORIZON: u64 = 7 * 24 * 3_600_000;
+#[cfg(feature = "short-horizon")]
+pub const TOMBSTONE_HORIZON: u64 = 10_000;
 pub const LINE_BYTES: usize = 29;
 pub const TRIP_PEERS: usize = 8;
 

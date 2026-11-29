@@ -1,0 +1,7 @@
+replicas: 6
+image:
+  repository: verdandi
+  tag: row09
+  pullPolicy: Never
+clusterKey:
+  secretName: verdandi-key

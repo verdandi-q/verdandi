@@ -646,6 +646,38 @@ impl Control {
                 .is_some_and(|p| p.matched >= self.node.raft.raft_log.committed)
     }
 
+    pub fn dbg_progress(&self) -> String {
+        if !self.is_leader() {
+            return format!(
+                "follower term={} last={} commit={} first={} lead={}",
+                self.node.raft.term,
+                self.node.raft.raft_log.last_index(),
+                self.node.raft.raft_log.committed,
+                self.node.raft.raft_log.first_index(),
+                self.node.raft.leader_id
+            );
+        }
+        let mut s = format!(
+            "term={} last={} commit={} first={} ",
+            self.node.raft.term,
+            self.node.raft.raft_log.last_index(),
+            self.node.raft.raft_log.committed,
+            self.node.raft.raft_log.first_index()
+        );
+        for (id, p) in self.node.raft.prs().iter() {
+            s += &format!(
+                "[{} {:?} m={} n={} paused={} pend={}] ",
+                id,
+                p.state,
+                p.matched,
+                p.next_idx,
+                p.is_paused(),
+                p.pending_snapshot
+            );
+        }
+        s
+    }
+
     pub fn pending_conf(&self) -> bool {
         self.node.raft.has_pending_conf()
     }

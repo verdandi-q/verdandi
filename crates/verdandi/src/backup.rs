@@ -18,7 +18,7 @@ use verdandi_store::engine::{Handle, IDLE_SEAL_MS};
 use verdandi_store::log::segment_file_name;
 use verdandi_store::records;
 
-use crate::runner::node_id;
+use crate::runner::{node_id, own_id};
 
 const TICK: Duration = Duration::from_secs(1);
 const CTL_EVERY: Duration = Duration::from_secs(10);
@@ -86,6 +86,13 @@ impl Backup {
             .join(format!("{segment}-{len:016x}"))
     }
 
+    pub fn block_key(&self, segment: SegmentId, offset: u64, len: u64) -> Key {
+        self.base
+            .clone()
+            .join("blk")
+            .join(format!("{segment}-{offset:016x}-{len:016x}"))
+    }
+
     pub fn control_key(&self, node: u64) -> Key {
         self.base.clone().join("ctl").join(format!("{node:016x}"))
     }
@@ -97,6 +104,10 @@ impl Backup {
     pub fn uploaded(&self) -> BTreeSet<SegmentId> {
         self.uploaded.lock().unwrap().clone()
     }
+}
+
+pub fn open_key(dir: &Path) -> std::io::Result<Vec<u8>> {
+    Ok(own_id(dir)?.to_be_bytes().to_vec())
 }
 
 pub fn pick(segment: SegmentId, holders: &[u64]) -> Option<u64> {
@@ -186,6 +197,36 @@ async fn send(
     Ok(true)
 }
 
+async fn send_blocks(
+    backup: &Backup,
+    source: &Source,
+    segment: SegmentId,
+    from: u64,
+) -> Result<u64, (&'static str, String)> {
+    let blocks = source
+        .handle
+        .blocks(segment, from)
+        .await
+        .map_err(|e| ("read a block", e.to_string()))?;
+    let mut next = from;
+    for (offset, bytes) in blocks {
+        let key = backup.block_key(segment, offset, bytes.len() as u64);
+        match backup.store.head(&key).await {
+            Ok(_) => {}
+            Err(object_store::Error::NotFound { .. }) => {
+                backup
+                    .store
+                    .put(&key, bytes.clone().into())
+                    .await
+                    .map_err(|e| ("upload a block", e.to_string()))?;
+            }
+            Err(e) => return Err(("check the block object", e.to_string())),
+        }
+        next = align(offset + bytes.len() as u64);
+    }
+    Ok(next)
+}
+
 pub async fn run(backup: Backup, source: Source) {
     let mut warned = Warned(BTreeSet::new());
     let mut done: BTreeSet<SegmentId> = BTreeSet::new();
@@ -194,6 +235,7 @@ pub async fn run(backup: Backup, source: Source) {
     let mut ctl_last: Option<Vec<u8>> = None;
     let mut record_last: Option<ClusterRecord> = None;
     let mut seen_stored: BTreeSet<SegmentId> = BTreeSet::new();
+    let mut sent_to: BTreeMap<SegmentId, u64> = BTreeMap::new();
     let mut listed_at: Option<Instant> = None;
     let mut list_wait = LIST_EVERY;
     let mut told: BTreeSet<SegmentId> = BTreeSet::new();
@@ -216,23 +258,32 @@ pub async fn run(backup: Backup, source: Source) {
             if done.contains(&segment) || waiting || !(source.mine)(segment) {
                 continue;
             }
-            if !sealed.contains(&segment) && !idle(&source, segment).await {
-                continue;
-            }
-            match send(&backup, &source, segment).await {
-                Ok(put) => {
-                    if put {
-                        backup.uploaded.lock().unwrap().insert(segment);
+            if sealed.contains(&segment) || idle(&source, segment).await {
+                match send(&backup, &source, segment).await {
+                    Ok(put) => {
+                        if put {
+                            backup.uploaded.lock().unwrap().insert(segment);
+                        }
+                        done.insert(segment);
+                        sent_to.remove(&segment);
+                        retry.remove(&segment);
+                        warned.worked("upload a segment");
                     }
-                    done.insert(segment);
-                    retry.remove(&segment);
-                    warned.worked("upload a segment");
+                    Err((kind, error)) => {
+                        warned.failed(kind, &error);
+                        let tries = retry.get(&segment).map_or(0, |(n, _)| *n) + 1;
+                        let wait = (RETRY_MIN * 2u32.saturating_pow(tries - 1)).min(RETRY_MAX);
+                        retry.insert(segment, (tries, Instant::now() + wait));
+                    }
                 }
-                Err((kind, error)) => {
-                    warned.failed(kind, &error);
-                    let tries = retry.get(&segment).map_or(0, |(n, _)| *n) + 1;
-                    let wait = (RETRY_MIN * 2u32.saturating_pow(tries - 1)).min(RETRY_MAX);
-                    retry.insert(segment, (tries, Instant::now() + wait));
+            } else {
+                let from = sent_to.get(&segment).copied().unwrap_or(PAGE);
+                match send_blocks(&backup, &source, segment, from).await {
+                    Ok(next) => {
+                        sent_to.insert(segment, next);
+                        warned.worked("upload a block");
+                    }
+                    Err((kind, error)) => warned.failed(kind, &error),
                 }
             }
         }
@@ -370,6 +421,16 @@ fn parse_name(name: &str) -> Option<(SegmentId, u64)> {
     ))
 }
 
+fn parse_block_name(name: &str) -> Option<(SegmentId, u64, u64)> {
+    let (rest, len) = name.rsplit_once('-')?;
+    let (segment, offset) = rest.rsplit_once('-')?;
+    Some((
+        SegmentId::from_str(segment).ok()?,
+        u64::from_str_radix(offset, 16).ok()?,
+        u64::from_str_radix(len, 16).ok()?,
+    ))
+}
+
 async fn fetch(backup: &Backup, key: &Key) -> Result<Vec<u8>> {
     Ok(backup.store.get(key).await?.bytes().await?.to_vec())
 }
@@ -425,6 +486,32 @@ pub async fn rehydrate(backup: &Backup, handle: &Handle) -> Result<bool> {
     for (segment, (_, key)) in &longest {
         let file = fetch(backup, key).await.context("fetch a segment")?;
         replay(handle, *segment, &file).await?;
+    }
+    let blocks = backup
+        .store
+        .list_with_delimiter(Some(&base.clone().join("blk")))
+        .await
+        .context("list the block objects")?;
+    let mut partial: BTreeMap<SegmentId, Vec<(u64, Key)>> = BTreeMap::new();
+    for object in blocks.objects {
+        if let Some((segment, offset, _)) = object.location.filename().and_then(parse_block_name)
+            && !longest.contains_key(&segment)
+        {
+            partial
+                .entry(segment)
+                .or_default()
+                .push((offset, object.location));
+        }
+    }
+    for (segment, mut list) in partial {
+        list.sort_by_key(|(offset, _)| *offset);
+        for (offset, key) in list {
+            let bytes = fetch(backup, &key).await.context("fetch a block")?;
+            handle
+                .replicate(segment, offset, bytes)
+                .await
+                .context("replay a block")?;
+        }
     }
     let listing = backup
         .store

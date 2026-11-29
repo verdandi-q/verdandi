@@ -25,8 +25,8 @@ async fn copies(c: &mut Cluster) -> Option<u64> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore]
 async fn ten_losses_in_five_minutes_raise_the_ack_count_within_one_sample() {
-    if !cfg!(feature = "slow-repair") {
-        panic!("run with --features slow-repair");
+    if !cfg!(feature = "slow-repair") || !cfg!(feature = "small-segments") {
+        panic!("run with --features slow-repair,small-segments");
     }
     let run = Instant::now();
     let mut c = Cluster::new("row18", 6, false).await;
@@ -79,6 +79,10 @@ async fn ten_losses_in_five_minutes_raise_the_ack_count_within_one_sample() {
             }
             if base.is_none() {
                 base = Some(now);
+                assert!(
+                    now < u64::from(MAX_COPIES),
+                    "the start count {now} is already MAX_COPIES, so no rise can show"
+                );
             }
         }
         sleep(Duration::from_secs(1)).await;
@@ -86,19 +90,15 @@ async fn ten_losses_in_five_minutes_raise_the_ack_count_within_one_sample() {
     eprintln!("C6 ROW18 kills-at={kills:?} base={base:?} changes={changes:?}");
     let base = base.expect("a probe was answered before the first loss");
     assert!(
-        base < u64::from(MAX_COPIES),
-        "the start count {base} is already MAX_COPIES, so no rise can show"
-    );
-    assert!(
         changes.iter().all(|(_, n, _)| *n >= base),
         "the controller ack count fell inside the quiet period: {changes:?}"
     );
-    let (t, _, count) = changes
+    let (t, _, at_kills) = changes
         .iter()
         .find(|(_, n, _)| *n > base)
         .copied()
         .expect("the controller ack count in GET / never rose over 10 losses");
-    let kill = kills.get(count.wrapping_sub(1)).copied().unwrap_or(0);
+    let kill = kills.get(at_kills.saturating_sub(1)).copied().unwrap_or(0);
     assert!(
         t.saturating_sub(kill) <= SAMPLE_MS / 1000 + 2,
         "rise {t} s came {} s after loss {count}",

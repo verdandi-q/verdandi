@@ -45,6 +45,7 @@ pub const DRAIN_S: u64 = 60;
 const BLOCK_CAP: usize = MAX_BLOCK - BLOCK_HEADER_LEN;
 const EMPTY_BODY: usize = 4;
 const EARLY_CAP: usize = 1024;
+const EARLY_MS: u64 = 10_000;
 const QUEUE_CAP: usize = 64 << 20;
 
 pub trait Clock: Send + Sync + 'static {
@@ -235,6 +236,7 @@ enum Command {
     Holding(Reply<Holding>),
     Status(Reply<Status>),
     Compact(Reply<()>),
+    AllStats(Reply<Vec<(String, GroupStats)>>),
     Stats {
         group: String,
         reply: Reply<Option<GroupStats>>,
@@ -497,6 +499,10 @@ impl Handle {
         self.call(|reply| Command::Stats { group, reply }).await
     }
 
+    pub async fn all_group_stats(&self) -> Result<Vec<(String, GroupStats)>, Error> {
+        self.call(Command::AllStats).await
+    }
+
     pub async fn compact(&self) -> Result<(), Error> {
         self.call(Command::Compact).await
     }
@@ -657,7 +663,7 @@ pub struct Engine<F: Fs> {
     held: bool,
     pushing_local: bool,
     unconfirmed: BTreeMap<(SegmentId, u64), Vec<u64>>,
-    early: BTreeMap<(SegmentId, u64), u32>,
+    early: BTreeMap<(SegmentId, u64), (u32, u64)>,
     lead_until: Option<u64>,
     open_foreign: BTreeSet<SegmentId>,
     stored: Option<BTreeSet<SegmentId>>,
@@ -694,6 +700,8 @@ pub struct Engine<F: Fs> {
     last_sweep: u64,
     active: Option<SegmentId>,
     replicas: BTreeMap<SegmentId, Replica>,
+    replica_queue: VecDeque<(SegmentId, u64, Vec<u8>, Reply<()>)>,
+    replica_flight: Option<(Replicating, Reply<()>)>,
     last_write: u64,
     last_tick: Option<u64>,
     last_prune: u64,
@@ -705,6 +713,16 @@ pub struct Engine<F: Fs> {
 struct Replica {
     file: Arc<dyn FsFile>,
     end: u64,
+}
+
+type ReplicaLanded = (std::io::Result<()>, Vec<u8>);
+
+struct Replicating {
+    segment: SegmentId,
+    offset: u64,
+    path: PathBuf,
+    file: Arc<dyn FsFile>,
+    task: tokio::task::JoinHandle<ReplicaLanded>,
 }
 
 #[derive(Default)]
@@ -884,6 +902,23 @@ fn engine_error(error: &log::Error) -> Error {
     }
 }
 
+async fn replica_landed(
+    slot: &mut Option<(Replicating, Reply<()>)>,
+) -> (
+    Replicating,
+    Reply<()>,
+    Result<ReplicaLanded, tokio::task::JoinError>,
+) {
+    let result = match slot {
+        Some((flight, _)) => (&mut flight.task).await,
+        None => std::future::pending().await,
+    };
+    match slot.take() {
+        Some((flight, reply)) => (flight, reply, result),
+        None => std::future::pending().await,
+    }
+}
+
 async fn reported(compactor: &mut Option<Compactor>) -> Option<Report> {
     match compactor {
         Some(c) => c.reports.recv().await,
@@ -1046,6 +1081,8 @@ impl<F: Fs + Clone> Engine<F> {
             last_sweep: clock.now_ms(),
             active: None,
             replicas: BTreeMap::new(),
+            replica_queue: VecDeque::new(),
+            replica_flight: None,
             last_write: 0,
             last_tick: None,
             last_prune: 0,
@@ -1159,8 +1196,14 @@ impl<F: Fs + Clone> Engine<F> {
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut open = true;
         while !self.stopped
-            && (open || self.flight.is_some() || !self.queue.is_empty() || !self.burying.is_empty())
+            && (open
+                || self.flight.is_some()
+                || self.replica_flight.is_some()
+                || !self.replica_queue.is_empty()
+                || !self.queue.is_empty()
+                || !self.burying.is_empty())
         {
+            self.start_replica();
             self.bury();
             self.flush();
             self.pass();
@@ -1176,6 +1219,10 @@ impl<F: Fs + Clone> Engine<F> {
                     }
                 },
                 (flight, result) = land(&mut self.flight) => self.landed(flight, result),
+                (flight, reply, landed) = replica_landed(&mut self.replica_flight) => {
+                    let result = self.replicated(flight, landed);
+                    reply.send(result).ok();
+                }
                 report = reported(&mut self.compactor) => self.report(report),
                 _ = ticker.tick(), if open => self.tick(),
             }
@@ -1281,11 +1328,16 @@ impl<F: Fs + Clone> Engine<F> {
                 reply.send(Ok(self.status())).ok();
             }
             Command::Stats { group, reply } => {
-                let mut stats = self.core.group_stats(&group, self.clock.now_ms());
-                if let Some(stats) = &mut stats {
-                    stats.settled_60s = self.acks_in_window(&group);
-                }
-                reply.send(Ok(stats)).ok();
+                reply.send(Ok(self.stats_of(&group))).ok();
+            }
+            Command::AllStats(reply) => {
+                let all = self
+                    .core
+                    .state()
+                    .group_names()
+                    .filter_map(|(name, _)| Some((name.to_owned(), self.stats_of(name)?)))
+                    .collect();
+                reply.send(Ok(all)).ok();
             }
             Command::Compact(reply) => {
                 self.pass_due = true;
@@ -1342,10 +1394,13 @@ impl<F: Fs + Clone> Engine<F> {
                         }
                     }
                     None => {
+                        let now = self.clock.now_ms();
+                        self.early
+                            .retain(|_, (_, at)| now.saturating_sub(*at) < EARLY_MS);
                         if self.early.len() >= EARLY_CAP {
                             self.early.pop_first();
                         }
-                        self.early.insert((segment, offset), copies);
+                        self.early.insert((segment, offset), (copies, now));
                     }
                 }
             }
@@ -1368,7 +1423,8 @@ impl<F: Fs + Clone> Engine<F> {
                 bytes,
                 reply,
             } => {
-                reply.send(self.replicate(segment, offset, bytes)).ok();
+                self.replica_queue
+                    .push_back((segment, offset, bytes, reply));
             }
             Command::Controls {
                 offset,
@@ -1389,7 +1445,14 @@ impl<F: Fs + Clone> Engine<F> {
                 let actions = self.core.set_led(segments);
                 self.act(actions, None);
             }
-            Command::Open(segments) => self.open_foreign = segments,
+            Command::Open(segments) => {
+                let left: Vec<SegmentId> =
+                    self.open_foreign.difference(&segments).copied().collect();
+                self.open_foreign = segments;
+                for segment in left {
+                    self.sealed(segment);
+                }
+            }
             Command::Stored(segments) => {
                 self.stored = Some(segments);
                 self.pass_due = true;
@@ -1469,7 +1532,12 @@ impl<F: Fs + Clone> Engine<F> {
         Ok(out)
     }
 
-    fn replicate(&mut self, segment: SegmentId, offset: u64, bytes: Vec<u8>) -> Result<(), Error> {
+    fn replicate(
+        &mut self,
+        segment: SegmentId,
+        offset: u64,
+        bytes: Vec<u8>,
+    ) -> Result<Option<Replicating>, Error> {
         if self.stopped {
             return Err(Error::Stopped);
         }
@@ -1517,7 +1585,7 @@ impl<F: Fs + Clone> Engine<F> {
                 return Err(self.fail());
             }
             return if stored == bytes {
-                Ok(())
+                Ok(None)
             } else {
                 Err(refused("a different block is at this offset"))
             };
@@ -1551,21 +1619,62 @@ impl<F: Fs + Clone> Engine<F> {
         };
         let file = Arc::clone(&replica.file);
         replica.end = offset + total;
-        let landed = file
-            .write_at(&bytes, offset)
-            .and_then(|()| file.sync_data())
-            .and_then(|()| {
-                if created {
-                    self.fs.sync_dir(&self.dir)
-                } else {
-                    Ok(())
+        let fs = self.fs.clone();
+        let dir = created.then(|| self.dir.clone());
+        let task = tokio::task::spawn_blocking(move || {
+            let landed = file
+                .write_at(&bytes, offset)
+                .and_then(|()| file.sync_data())
+                .and_then(|()| dir.map_or(Ok(()), |dir| fs.sync_dir(&dir)));
+            (landed, bytes)
+        });
+        Ok(Some(Replicating {
+            segment,
+            offset,
+            path,
+            file: Arc::clone(&replica.file),
+            task,
+        }))
+    }
+
+    fn start_replica(&mut self) {
+        while self.replica_flight.is_none() {
+            let Some((segment, offset, bytes, reply)) = self.replica_queue.pop_front() else {
+                return;
+            };
+            match self.replicate(segment, offset, bytes) {
+                Ok(Some(flight)) => self.replica_flight = Some((flight, reply)),
+                Ok(None) => {
+                    reply.send(Ok(())).ok();
                 }
-            });
-        if landed.is_err() {
-            return Err(self.fail());
+                Err(e) => {
+                    reply.send(Err(e)).ok();
+                }
+            }
         }
+    }
+
+    fn replicated(
+        &mut self,
+        flight: Replicating,
+        landed: Result<(std::io::Result<()>, Vec<u8>), tokio::task::JoinError>,
+    ) -> Result<(), Error> {
+        let Ok((Ok(()), bytes)) = landed else {
+            return Err(self.fail());
+        };
+        let Replicating {
+            segment,
+            offset,
+            path,
+            file,
+            ..
+        } = flight;
+        let total = bytes.len() as u64;
+        let (header, body) =
+            decode_bytes(&bytes, offset).map_err(|_| refused("the block is damaged"))?;
         let mut fold = Fold::default();
         fold.visit(&mut self.core, &path, &header, body);
+        self.damage.extend(fold.damage);
         if let Some(id) = fold.max_id {
             self.last_id = self.last_id.max((id.ms(), u16::MAX));
         }
@@ -2334,7 +2443,7 @@ impl<F: Fs + Clone> Engine<F> {
         let key = (written.segment, written.offset);
         if self.held && !landing.local {
             match self.early.remove(&key) {
-                Some(copies) => {
+                Some((copies, _)) => {
                     let result = if copies > 0 {
                         Ok(())
                     } else {
@@ -2451,6 +2560,9 @@ impl<F: Fs + Clone> Engine<F> {
         self.buried = None;
         self.awaits.clear();
         self.waiters.clear();
+        for (.., reply) in std::mem::take(&mut self.replica_queue) {
+            reply.send(Err(Error::Stopped)).ok();
+        }
         for (_, waiting) in std::mem::take(&mut self.keys_in_flight) {
             for reply in waiting {
                 reply.send(Err(Error::Stopped)).ok();
@@ -2758,6 +2870,12 @@ impl<F: Fs + Clone> Engine<F> {
             }
         }
         self.release_ticket(ticket, Ok(()));
+    }
+
+    fn stats_of(&self, group: &str) -> Option<GroupStats> {
+        let mut stats = self.core.group_stats(group, self.clock.now_ms())?;
+        stats.settled_60s = self.acks_in_window(group);
+        Some(stats)
     }
 
     fn status(&self) -> Status {

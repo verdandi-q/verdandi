@@ -33,7 +33,7 @@ async fn ack(c: &Cluster, ip: &str) -> (u64, u64) {
     let root: Value = serde_json::from_slice(&root.bytes().await.expect("body")).expect("json");
     (
         body["copies"].as_u64().expect("copies in the reply"),
-        root["copies"]["ack_count"].as_u64().expect("ack_count"),
+        root["copies"]["floor"].as_u64().expect("floor"),
     )
 }
 
@@ -77,9 +77,13 @@ async fn five_scale_and_replace_events_then_five_three_node_kill_sets_and_the_lo
         c.wait_ready(120).await;
         sleep(Duration::from_secs(5)).await;
         let ip = c.nodes[live[0]].ip.clone();
-        let (copies, floor) = ack(&c, &ip).await;
+        let mut samples = Vec::new();
+        for _ in 0..3 {
+            samples.push(ack(&c, &ip).await);
+            sleep(Duration::from_secs(1)).await;
+        }
         eprintln!(
-            "C6 ROW12 event={event} members={members:?} live={} ack-copies={copies} floor={floor} secs={:.0}",
+            "C6 ROW12 event={event} members={members:?} live={} ack-copies-and-floor={samples:?} secs={:.0}",
             live.len(),
             at.elapsed().as_secs_f64()
         );
@@ -89,12 +93,14 @@ async fn five_scale_and_replace_events_then_five_three_node_kill_sets_and_the_lo
             live.len(),
             c.logs()
         );
-        assert!(
-            copies >= floor.min(live.len() as u64),
-            "after {event}: ack copies {copies} below min(floor {floor}, live {})\n{}",
-            live.len(),
-            c.logs()
-        );
+        for (copies, floor) in samples {
+            assert!(
+                copies >= floor.min(live.len() as u64),
+                "after {event}: ack copies {copies} below min(floor {floor}, live {})\n{}",
+                live.len(),
+                c.logs()
+            );
+        }
     }
     let mut seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

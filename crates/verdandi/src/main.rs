@@ -56,10 +56,20 @@ fn cluster() -> anyhow::Result<Option<Cluster>> {
     Ok(Some(Cluster { key, url }))
 }
 
-fn backup(key: &[u8]) -> anyhow::Result<Option<Backup>> {
-    env(BACKUP)?
-        .map(|url| Backup::open(&url, key).with_context(|| format!("{BACKUP} is not valid")))
-        .transpose()
+fn backup(cluster: Option<&Cluster>) -> anyhow::Result<Option<Backup>> {
+    let Some(url) = env(BACKUP)? else {
+        return Ok(None);
+    };
+    let key = match cluster {
+        Some(c) => c.key.as_bytes().to_vec(),
+        None => {
+            std::fs::create_dir_all("data").context("create ./data")?;
+            verdandi::backup::open_key(Path::new("data")).context("read ./data/node-id")?
+        }
+    };
+    Backup::open(&url, &key)
+        .map(Some)
+        .with_context(|| format!("{BACKUP} is not valid"))
 }
 
 fn local_ip(url: &str) -> anyhow::Result<IpAddr> {
@@ -86,7 +96,7 @@ fn local_ip(url: &str) -> anyhow::Result<IpAddr> {
 
 fn main() -> anyhow::Result<()> {
     let cluster = cluster()?;
-    let backup = backup(cluster.as_ref().map_or(&[][..], |c| c.key.as_bytes()))?;
+    let backup = backup(cluster.as_ref())?;
     if cluster.is_none() {
         eprintln!("warning: {OPEN_MODE}");
     }

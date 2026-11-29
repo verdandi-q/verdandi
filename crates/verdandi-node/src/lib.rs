@@ -1454,6 +1454,9 @@ impl Node {
                 *trip = (trip.0.max(head.restart), trip.1.max(sent));
             }
             Msg::Raft(message) => {
+                if self.me == 3 && now > 180000 {
+                    eprintln!("DBGR {} {:?} idx={} n={}", now, message.get_msg_type(), message.index, message.entries.len());
+                }
                 match self.raft.step(message) {
                     Ok(()) | Err(raft::Error::StepPeerNotFound | raft::Error::ProposalDropped) => {}
                     Err(_) => out.effects.push(Effect::RaftRefused),
@@ -2432,6 +2435,9 @@ impl Node {
 
     fn flush(&mut self, out: &mut Output) {
         let msgs = self.raft.drain().expect("the control plane drains");
+        if (self.me == 3 || self.raft.is_leader()) && self.now > 100000 {
+            { static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0); let b = self.now / 2000 * 10 + self.me; if LAST.swap(b, std::sync::atomic::Ordering::Relaxed) != b { eprintln!("DBG {} N{} {}", self.now, self.me, self.raft.dbg_progress()); } }
+        }
         let saved = Arc::new(self.raft.save().expect("the control plane saves"));
         let term = self.raft.is_leader().then(|| self.raft.term());
         let old = std::mem::replace(&mut self.saved, saved.clone());
@@ -2443,6 +2449,9 @@ impl Node {
         for m in msgs {
             let to = m.to;
             let snapshot = m.get_msg_type() == MessageType::MsgSnapshot;
+            if self.now > 180000 && (to == 3 || self.me == 3) {
+                eprintln!("DBGM {} {}->{} {:?} idx={} logterm={} commit={} reject={} hint={} n={}", self.now, self.me, to, m.get_msg_type(), m.index, m.log_term, m.commit, m.reject, m.reject_hint, m.entries.len());
+            }
             let version = self.raft.meta().version;
             let ok = match out.send.as_mut() {
                 Some(send) => send(to, Msg::Raft(m), version),
@@ -2451,7 +2460,14 @@ impl Node {
                     true
                 }
             };
+            if self.now > 180000 && (to == 3 || self.me == 3) {
+                eprintln!("DBGO {} {}->{} ok={}", self.now, self.me, to, ok);
+            }
             if snapshot {
+                eprintln!(
+                    "DBG {} snapshot from {} to {} ok={}",
+                    self.now, self.me, to, ok
+                );
                 self.raft.report_snapshot(to, ok);
                 self.flush(out);
             }

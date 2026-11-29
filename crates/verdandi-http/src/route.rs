@@ -1,4 +1,6 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -16,12 +18,15 @@ use verdandi_core::lease::Receipt;
 use verdandi_net::{Hello, seal};
 
 use crate::error::Fail;
-use crate::hello::{Cluster, HOP_ADDR};
+use crate::hello::Cluster;
 
 pub const HOP: &str = "x-vd-hop";
+pub const HOP_PATH: &str = "x-vd-hop-path";
 pub const PARTIAL: &str = "x-vd-partial";
 const HTTP_PORT: u16 = 8080;
 const CALL: Duration = Duration::from_secs(5);
+const HOP_SKEW_MS: u64 = 5_000;
+const HOP_PREFIX: &str = "hop:";
 
 pub type Item = (String, Box<RawValue>);
 
@@ -61,6 +66,25 @@ fn json(body: Bytes) -> Response {
     ([(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0))
+}
+
+fn fingerprint(method: &str, path: &str) -> u64 {
+    let mut hash = DefaultHasher::new();
+    method.hash(&mut hash);
+    path.hash(&mut hash);
+    hash.finish()
+}
+
+fn parse_hop(addr: &str) -> Option<(u64, u64)> {
+    let rest = addr.strip_prefix(HOP_PREFIX)?;
+    let (to, path) = rest.split_once(':')?;
+    Some((to.parse().ok()?, u64::from_str_radix(path, 16).ok()?))
+}
+
 impl Route {
     pub(crate) fn of(
         cluster: Option<Extension<Arc<Cluster>>>,
@@ -80,7 +104,22 @@ impl Route {
                     .ok()
                     .and_then(|text| STANDARD.decode(text).ok())
                     .unwrap_or_default();
-                if cluster.accept(&sealed)?.addr != HOP_ADDR {
+                let hello = cluster.accept(&sealed)?;
+                let Some((target, path)) = parse_hop(&hello.addr) else {
+                    return Err(Fail::new(
+                        StatusCode::FORBIDDEN,
+                        "the hop header is not valid",
+                        "send the request without the hop header",
+                    ));
+                };
+                let sent = headers
+                    .get(HOP_PATH)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| u64::from_str_radix(v, 16).ok());
+                if target != peers.me
+                    || sent != Some(path)
+                    || hello.sent_ms.abs_diff(now_ms()) > HOP_SKEW_MS
+                {
                     return Err(Fail::new(
                         StatusCode::FORBIDDEN,
                         "the hop header is not valid",
@@ -101,11 +140,11 @@ impl Route {
         !self.hop && receipt.issuer() != self.peers.me
     }
 
-    fn token(&self) -> Option<String> {
+    fn token(&self, to: u64, path: u64) -> Option<String> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
         let hello = Hello {
             node: self.peers.me,
-            addr: HOP_ADDR.to_owned(),
+            addr: format!("{HOP_PREFIX}{to}:{path:016x}"),
             incarnation: 0,
             sent_ms: u64::try_from(now.as_millis()).ok()?,
             cluster: None,
@@ -128,9 +167,11 @@ impl Route {
     ) -> Option<(StatusCode, Bytes)> {
         let mut addr: SocketAddr = self.peers.addrs.get(&id)?.parse().ok()?;
         addr.set_port(HTTP_PORT);
+        let path_id = fingerprint(method.as_str(), path);
         let sent = client()
             .request(method, format!("http://{addr}{path}"))
-            .header(HOP, self.token()?)
+            .header(HOP, self.token(id, path_id)?)
+            .header(HOP_PATH, format!("{path_id:016x}"))
             .header(header::CONTENT_TYPE, "application/json")
             .body(body)
             .send()

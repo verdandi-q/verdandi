@@ -193,6 +193,31 @@ async fn a_wiped_node_gets_its_unsettled_messages_back() {
     engine.abort();
 }
 
+#[test]
+fn open_mode_nodes_in_one_bucket_each_get_their_own_prefix() {
+    let work = tempdir();
+    let bucket = work.path().join("bucket");
+    let (a, b) = (work.path().join("a"), work.path().join("b"));
+    for dir in [&bucket, &a, &b] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let segment = SegmentId {
+        incarnation: 1,
+        seq: 0,
+    };
+    let key_a = backup::open_key(&a).unwrap();
+    let key_b = backup::open_key(&b).unwrap();
+    assert_ne!(key_a, key_b);
+    assert_eq!(backup::open_key(&a).unwrap(), key_a);
+    let of = |key: &[u8]| {
+        Backup::open(&url(&bucket), key)
+            .unwrap()
+            .segment_key(segment, 0)
+    };
+    assert_ne!(of(&key_a), of(&key_b));
+    assert_ne!(of(&key_a), of(b""));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_single_node_uploads_a_sealed_segment_and_its_control_snapshot() {
     let work = tempdir();
@@ -239,6 +264,40 @@ async fn a_single_node_uploads_a_sealed_segment_and_its_control_snapshot() {
     assert_eq!(backup.uploaded(), BTreeSet::from([id]));
     drop(handle);
     engine.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_single_node_uploads_open_blocks_and_restores_them() {
+    let work = tempdir();
+    let store = work.path().join("store");
+    let bucket = work.path().join("bucket");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::create_dir_all(&bucket).unwrap();
+    let clock = TestClock::new(1_000);
+    let (handle, engine) =
+        Engine::open(RealFs, &store, Arc::new(clock.clone()), Box::new(OsRandom))
+            .await
+            .unwrap();
+    let engine = tokio::spawn(engine.run());
+    handle.publish(vec![message("one")], None).await.unwrap();
+    let backup = Backup::open(&url(&bucket), b"").unwrap();
+    tokio::spawn(backup::run(
+        backup.clone(),
+        Source::alone(handle.clone(), store.clone()),
+    ));
+    until("a block object", async || {
+        (!names(&backup, "blk").await.is_empty()).then_some(())
+    })
+    .await;
+    assert!(handle.sealed().await.unwrap().is_empty());
+    let (restored, restored_engine) = start(&work.path().join("b"), &clock).await;
+    let reader = Backup::open(&url(&bucket), b"").unwrap();
+    assert!(backup::rehydrate(&reader, &restored).await.unwrap());
+    assert_eq!(take_all(&restored, "g", 10).await.len(), 1);
+    drop(handle);
+    drop(restored);
+    engine.abort();
+    restored_engine.abort();
 }
 
 struct Member {

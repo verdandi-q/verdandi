@@ -158,6 +158,7 @@ async fn probe(ip: String, ready: Arc<AtomicBool>, pin: Arc<AtomicBool>) {
 pub async fn status(http: &Client, ip: &str) -> Option<(u64, BTreeSet<u64>)> {
     let reply = http
         .get(format!("http://{ip}:8080/s/_vd.status"))
+        .bearer_auth(KEY)
         .timeout(Duration::from_secs(2))
         .send()
         .await
@@ -340,16 +341,67 @@ pub struct Record {
     pub sent: usize,
 }
 
+#[derive(Clone, Debug)]
+pub struct Ack {
+    pub key: String,
+    pub copies: u32,
+    pub floor: u32,
+    pub live: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Bar {
+    floor: u32,
+    live: usize,
+}
+
 pub struct Load {
     pub rec: Arc<Mutex<Record>>,
+    acks: Arc<Mutex<Vec<Ack>>>,
     stop: Arc<AtomicBool>,
     tasks: Vec<JoinHandle<()>>,
 }
 
+async fn floor(http: &Client, ip: &str) -> Option<u32> {
+    let reply = http
+        .get(format!("http://{ip}:8080/"))
+        .header("Accept", "application/json")
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .ok()?;
+    let body: Value = serde_json::from_slice(&reply.bytes().await.ok()?).ok()?;
+    u32::try_from(body["copies"]["floor"].as_u64()?).ok()
+}
+
+async fn watch_floor(http: Client, ips: Vec<String>, bar: Arc<Mutex<Bar>>, stop: Arc<AtomicBool>) {
+    while !stop.load(Relaxed) {
+        let (mut low, mut live, mut members) = (u32::MAX, 0, usize::MAX);
+        for ip in &ips {
+            if let (Some(f), Some(s)) = (floor(&http, ip).await, status(&http, ip).await) {
+                low = low.min(f);
+                live += 1;
+                members = members.min(s.1.len());
+            }
+        }
+        if live > 0 {
+            *bar.lock().unwrap() = Bar {
+                floor: low,
+                live: live.min(members),
+            };
+        }
+        sleep(Duration::from_secs(1)).await;
+    }
+}
+
+// allow: the publisher shares the record, the acks and the bar with the load
+#[allow(clippy::too_many_arguments)]
 async fn publisher(
     http: Client,
     lb: String,
     rec: Arc<Mutex<Record>>,
+    acks: Arc<Mutex<Vec<Ack>>>,
+    bar: Arc<Mutex<Bar>>,
     stop: Arc<AtomicBool>,
     p: usize,
     pad: usize,
@@ -373,6 +425,13 @@ async fn publisher(
             && let Ok(body) = serde_json::from_slice::<Value>(&bytes)
         {
             ok = true;
+            let Bar { floor, live } = *bar.lock().unwrap();
+            acks.lock().unwrap().push(Ack {
+                key: key.clone(),
+                copies: body["copies"].as_u64().map_or(0, |n| n as u32),
+                floor,
+                live,
+            });
             let mut rec = rec.lock().unwrap();
             for id in body["ids"].as_array().into_iter().flatten() {
                 if let Some(id) = id.as_str() {
@@ -426,13 +485,22 @@ async fn consumer(http: Client, lb: String, rec: Arc<Mutex<Record>>, stop: Arc<A
 impl Load {
     pub fn start(c: &Cluster, publishers: usize, consumers: usize, pad: usize, pause: u64) -> Load {
         let rec: Arc<Mutex<Record>> = Arc::default();
+        let acks: Arc<Mutex<Vec<Ack>>> = Arc::default();
+        let bar: Arc<Mutex<Bar>> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
-        let mut tasks = Vec::new();
+        let mut tasks = vec![tokio::spawn(watch_floor(
+            c.http.clone(),
+            c.nodes.iter().map(|n| n.ip.clone()).collect(),
+            bar.clone(),
+            stop.clone(),
+        ))];
         for p in 0..publishers {
             tasks.push(tokio::spawn(publisher(
                 c.http.clone(),
                 c.lb.clone(),
                 rec.clone(),
+                acks.clone(),
+                bar.clone(),
                 stop.clone(),
                 p,
                 pad,
@@ -447,7 +515,12 @@ impl Load {
                 stop.clone(),
             )));
         }
-        Load { rec, stop, tasks }
+        Load {
+            rec,
+            acks,
+            stop,
+            tasks,
+        }
     }
 
     pub fn snapshot(&self) -> Record {
@@ -468,11 +541,16 @@ impl Load {
     }
 
     pub async fn stop(self) -> Record {
+        self.stop_acks().await.0
+    }
+
+    pub async fn stop_acks(self) -> (Record, Vec<Ack>) {
         self.stop.store(true, Relaxed);
         for task in self.tasks {
             task.await.expect("load task");
         }
-        std::mem::take(&mut *self.rec.lock().unwrap())
+        let rec = std::mem::take(&mut *self.rec.lock().unwrap());
+        (rec, std::mem::take(&mut *self.acks.lock().unwrap()))
     }
 }
 
@@ -632,5 +710,11 @@ pub fn below_floor(c: &Cluster, rec: &Record) -> Vec<String> {
     keys.into_iter()
         .filter(|k| copies.get(*k).copied().unwrap_or(0) < 2)
         .cloned()
+        .collect()
+}
+
+pub fn below_bar(acks: &[Ack]) -> Vec<&Ack> {
+    acks.iter()
+        .filter(|a| (a.copies as usize) < (a.floor as usize).min(a.live))
         .collect()
 }

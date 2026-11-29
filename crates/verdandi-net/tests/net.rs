@@ -202,3 +202,27 @@ async fn a_link_that_never_carries_a_frame_redials_with_backoff() {
     let n = accepts.load(std::sync::atomic::Ordering::Relaxed);
     assert!(n <= 6, "{n} dials in 1.5 s");
 }
+
+#[tokio::test]
+async fn a_net_refuses_a_link_from_a_new_peer_when_its_peer_table_is_full() {
+    let (hub, mut rhub) = node(1000).await;
+    let mut spokes = Vec::new();
+    for id in 1..=256 {
+        let (spoke, _rx) = node(id).await;
+        spoke.connect(1000, hub.addr());
+        spoke.send(1000, Msg::Lose(id), W);
+        assert!(matches!(got(&mut rhub).await, (from, Msg::Lose(_)) if from == id));
+        spokes.push(spoke);
+    }
+    let (late, _rx) = node(257).await;
+    late.connect(1000, hub.addr());
+    late.send(1000, Msg::Lose(257), W);
+    assert!(
+        timeout(Duration::from_millis(500), rhub.recv())
+            .await
+            .is_err(),
+        "a frame came from a peer over the cap"
+    );
+    assert!(!hub.linked(257));
+    assert!(hub.linked(1));
+}

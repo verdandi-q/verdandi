@@ -689,11 +689,6 @@ fn a_copy_that_no_holder_set_names_does_not_count_when_its_node_dies_first() {
             w.advance(5_000);
         }
         assert!(!w.segments[&id].holders.holders.contains(&x), "seed {seed}");
-        eprintln!(
-            "DBG {seed} losses {} floors {:?}",
-            w.losses.len(),
-            floors(&w)
-        );
         assert!(
             floors(&w).into_iter().max().expect("a floor") > before,
             "seed {seed}: floor did not rise after the loss: {:?}",
@@ -2562,6 +2557,22 @@ fn cuts_with_frame_loss_seed_29_reconciles_each_node_after_the_heal() {
 }
 
 #[test]
+fn cuts_with_frame_loss_seed_26_never_redelivers_after_a_stale_holder_joins_the_isr() {
+    cut_run(26, 0.2, 0.0, CUTS_LOSS_BOUND_MS);
+}
+
+#[test]
+fn cuts_with_frame_loss_seed_53_resends_a_lost_snapshot() {
+    cut_run(53, 0.2, 0.0, CUTS_LOSS_BOUND_MS);
+}
+
+#[test]
+fn cuts_with_frame_loss_seeds_15_and_32_resend_a_lost_snapshot() {
+    cut_run(15, 0.2, 0.0, CUTS_LOSS_BOUND_MS);
+    cut_run(32, 0.2, 0.0, CUTS_LOSS_BOUND_MS);
+}
+
+#[test]
 fn cuts_with_frame_loss() {
     cuts_with(SEEDS, "LOSS", 0.2, 0.0, CUTS_LOSS_BOUND_MS);
 }
@@ -3321,26 +3332,4 @@ fn raft_election_time_after_a_leader_kill() {
         at(99),
         times[times.len() - 1]
     );
-}
-
-#[test]
-fn scratch_cuts_seed() {
-    let first = setting("SCR_FIRST", 0);
-    let count = setting("SCR_COUNT", 1);
-    let kind = setting("SCR_KIND", 0);
-    let (loss, restarts, bound) = if kind == 0 {
-        (0.2, 0.0, CUTS_LOSS_BOUND_MS)
-    } else {
-        (0.0, 0.3, CUTS_RESTARTS_BOUND_MS)
-    };
-    let bad: Vec<u64> = (first..first + count)
-        .filter(|s| {
-            std::panic::catch_unwind(|| {
-                cut_run(*s, loss, restarts, bound);
-            })
-            .is_err()
-        })
-        .collect();
-    println!("SCRATCH kind={kind} first={first} count={count} bad={bad:?}");
-    assert!(bad.is_empty());
 }
