@@ -2975,10 +2975,16 @@ impl Node {
                 )
             })
         };
-        let waiting = view.live().map(|(d, _)| d).any(|d| {
-            let (stop, drained, _) = flags(d);
-            !stop && !drained && (self.raft.learners().contains(&d) || !meta.members.contains(&d))
-        });
+        let all_stop = self.every_member_stops();
+        let needed = |m: u64| {
+            meta.segments.iter().any(|(id, s)| {
+                s.holders.holders.contains(&m)
+                    || s.isr.contains(&m)
+                        && !s.isr.iter().any(|h| {
+                            *h != m && meta.members.contains(h) && self.marked(now, *h, *id)
+                        })
+            })
+        };
         let drops: Vec<Command> = meta
             .segments
             .values()
@@ -2994,16 +3000,6 @@ impl Node {
                     .then(|| Command::Holders(s.holders.with(me, kept)))
             })
             .collect();
-        let needed = |m: u64| {
-            meta.segments.iter().any(|(id, s)| {
-                s.isr.contains(&m)
-                    && !s
-                        .isr
-                        .iter()
-                        .any(|h| *h != m && meta.members.contains(h) && self.marked(now, *h, *id))
-            })
-        };
-        let all_stop = self.every_member_stops();
         let remove = meta.members.iter().copied().find(|m| {
             let (stop, drained, remaining) = flags(*m);
             let stop = stop && !all_stop;
@@ -3012,7 +3008,7 @@ impl Node {
                     && (stop && !needed(*m)
                         || drained && !needed(*m)
                         || self.lose.contains(m)
-                        || waiting && view.absent_since(*m).is_some_and(|t| run >= t + REPLACE_MS)
+                        || view.absent_since(*m).is_some_and(|t| run >= t + REPLACE_MS)
                         || view
                             .absent_since(*m)
                             .is_some_and(|t| run >= t + TOMBSTONE_HORIZON))

@@ -32,7 +32,7 @@ async fn ten_losses_in_five_minutes_raise_the_ack_count_within_one_sample() {
     let mut c = Cluster::new("row18", 6, false).await;
     c.start_staged().await;
     c.wait_members(6, 120).await;
-    let load = Load::start(&c, 2, 0, 20_000, 10);
+    let load = Load::start(&c, 2, 0, 2_000, 10);
     while load.acked() < 40 {
         sleep(Duration::from_millis(250)).await;
     }

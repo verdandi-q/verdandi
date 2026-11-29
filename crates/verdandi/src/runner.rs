@@ -38,7 +38,7 @@ use verdandi_node::{
     Cmd, Effect, Inbound, Input, Job, Knobs, LEASE_MS, Msg, Node, Output, STEP_MS, Sense, Store,
     expired, node_sample,
 };
-use verdandi_store::block::{align, decode_bytes};
+use verdandi_store::block::{PAGE, align, decode_bytes};
 use verdandi_store::engine::Handle;
 use verdandi_store::records::{self, Control as Stored};
 
@@ -271,6 +271,7 @@ struct Data {
     segs: BTreeMap<SegmentId, Seg>,
     ids: BTreeMap<u64, SegmentId>,
     pend: BTreeMap<(u64, u64), Pend>,
+    sizes: BTreeMap<u64, u64>,
     led: Option<BTreeSet<SegmentId>>,
     led_until: u64,
     gaps: BTreeSet<u64>,
@@ -603,6 +604,7 @@ impl Driver {
                     segs: BTreeMap::new(),
                     ids,
                     pend: BTreeMap::new(),
+                    sizes: BTreeMap::new(),
                     led: Some(BTreeSet::new()),
                     led_until,
                     gaps: BTreeSet::new(),
@@ -1272,6 +1274,7 @@ impl Driver {
             incarnation: segment.0,
             seq: segment.1,
         };
+        let size = offset + (bytes.len() as u64).saturating_sub(PAGE);
         let stored = node_id(sid) == id
             && data
                 .handle
@@ -1279,6 +1282,10 @@ impl Driver {
                 .await
                 .inspect_err(|e| warn!("a replica block was refused: {e}"))
                 .is_ok();
+        if stored && let Some(data) = self.data.as_mut() {
+            let slot = data.sizes.entry(id).or_default();
+            *slot = (*slot).max(size);
+        }
         let (adopt_now, gap) = match self.data.as_mut() {
             Some(d) if stored => (d.ids.insert(id, sid).is_none() || d.gaps.remove(&id), false),
             Some(d) => (false, d.ids.contains_key(&id) && d.gaps.insert(id)),
@@ -1613,12 +1620,13 @@ impl Driver {
             if self.node.set_of(id).is_none() {
                 return Ok(());
             }
-            let mut sealed = self.step_fx(vec![Cmd::Seal { reached: copies }], Vec::new())?;
+            let sealed = self.step_fx(vec![Cmd::Seal { reached: copies }], Vec::new())?;
             if sealed
                 .iter()
                 .any(|e| matches!(e, Effect::RefusedWrite { resealed: true }))
             {
-                sealed = self.step_fx(vec![Cmd::Seal { reached: copies }], Vec::new())?;
+                self.finish(id, offset, 0).await?;
+                return Ok(());
             }
             sealed.iter().any(|e| matches!(e, Effect::Stored { .. }))
         } else if holders.saturating_sub(failed) < min {
@@ -1631,16 +1639,20 @@ impl Driver {
     }
 
     fn want(&self, sid: SegmentId) -> usize {
-        let isr = self
-            .node
-            .raft
-            .meta()
-            .segments
-            .get(&node_id(sid))
-            .map_or(0, |m| m.isr.len());
-        usize::from(self.node.ctl.floor.value)
-            .min(isr)
-            .max(usize::from(KEYED_MIN_COPIES))
+        let meta = self.node.raft.meta();
+        let floor = usize::from(self.node.ctl.floor.value);
+        let Some(seg) = meta.segments.get(&node_id(sid)) else {
+            return floor.max(usize::from(KEYED_MIN_COPIES));
+        };
+        let all_live = meta
+            .members
+            .iter()
+            .all(|m| self.node.view.live().any(|(d, _)| d == *m));
+        if all_live && seg.holders.holders.len() >= floor {
+            floor.max(usize::from(KEYED_MIN_COPIES))
+        } else {
+            floor.min(seg.isr.len()).max(usize::from(KEYED_MIN_COPIES))
+        }
     }
 
     async fn finish(&mut self, id: u64, offset: u64, copies: usize) -> Result<()> {
@@ -1662,6 +1674,11 @@ impl Driver {
             return Ok(());
         };
         data.ids.insert(id, sid);
+        let size = offset
+            .saturating_add(bytes.len() as u64)
+            .saturating_sub(PAGE);
+        let slot = data.sizes.entry(id).or_default();
+        *slot = (*slot).max(size);
         data.segs
             .entry(sid)
             .or_insert_with(|| Seg {
@@ -2078,13 +2095,18 @@ impl Driver {
             Some(data) => disk_use(&data.handle).await?,
             None => (None, 0),
         };
+        let sizes = self
+            .data
+            .as_ref()
+            .map(|data| data.sizes.clone())
+            .unwrap_or_default();
         let sense = Sense {
             now,
             run,
             cap,
             used,
             headroom: 1.0,
-            sizes: Default::default(),
+            sizes,
         };
         let sampled = node_sample(&mut self.node, &sense);
         if sampled.refused {

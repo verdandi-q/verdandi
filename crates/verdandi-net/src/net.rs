@@ -268,7 +268,7 @@ impl Net {
             let mut known = peer.addr.lock().unwrap();
             if known
                 .as_ref()
-                .is_some_and(|known| !known.is_empty() && known != &addr)
+                .is_some_and(|known| !known.is_empty() && known != addr)
             {
                 return false;
             }

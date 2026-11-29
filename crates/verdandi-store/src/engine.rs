@@ -18,8 +18,7 @@ use verdandi_core::{
 
 use crate::block::{
     BLOCK_HEADER_LEN, BlockHeader, FILE_HEADER_LEN, FileHeader, FileKind, MAX_BLOCK, PAGE,
-    SEGMENT_BYTES,
-    align, decode_bytes, encode_block,
+    SEGMENT_BYTES, align, decode_bytes, encode_block,
 };
 use crate::compaction::{Compactor, Job, Keep, Output, Report, Scanned};
 use crate::fs::{Fs, FsFile, FsStat};

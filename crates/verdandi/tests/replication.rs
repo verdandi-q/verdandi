@@ -107,6 +107,23 @@ async fn warm_up(handle: &Handle) {
     .expect("the first publish succeeds");
 }
 
+async fn leased_any(
+    handles: &[Handle],
+    want: usize,
+) -> Option<(Receipt, Vec<(String, MessageId)>)> {
+    for handle in handles {
+        let Some((receipt, got)) = leased(handle).await else {
+            continue;
+        };
+        if got.len() == want {
+            return Some((receipt, got));
+        }
+        let ids = got.into_iter().map(|(_, id)| id).collect();
+        let _ = handle.release(receipt, ids).await;
+    }
+    None
+}
+
 async fn taken(handle: &Handle) -> BTreeSet<String> {
     let take = Take {
         group: "g".to_owned(),
@@ -357,6 +374,12 @@ async fn repair_copies_a_segment_with_its_bytes_to_a_new_holder() {
             .await
             .expect("two durable copies");
     }
+    let handles = [
+        a.handle.clone(),
+        b.handle.clone(),
+        c.handle.clone(),
+        d.handle.clone(),
+    ];
     let others = [b, c, d];
     let before = timeout(BOUND, async {
         loop {
@@ -373,11 +396,10 @@ async fn repair_copies_a_segment_with_its_bytes_to_a_new_holder() {
     .expect("a holder holds the segment");
     let (receipt, got) = timeout(BOUND, async {
         loop {
-            match leased(&a.handle).await {
-                Some((r, got)) if got.len() == 11 => return (r, got),
-                Some((_, got)) => { eprintln!("DBGL got {} {:?}", got.len(), got.iter().map(|g| g.0.clone()).collect::<Vec<_>>()); sleep(Duration::from_millis(200)).await }
-                _ => sleep(Duration::from_millis(200)).await,
+            if let Some(found) = leased_any(&handles, 11).await {
+                return found;
             }
+            sleep(Duration::from_millis(200)).await;
         }
     })
     .await

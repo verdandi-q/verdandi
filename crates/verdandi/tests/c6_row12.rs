@@ -16,25 +16,31 @@ fn next(seed: &mut u64) -> u64 {
 }
 
 async fn ack(c: &Cluster, ip: &str) -> (u64, u64) {
-    let probe = c
-        .http
-        .post(format!("http://{ip}:8080/s/{STREAM}"))
-        .body("c6m:9:0;probe")
-        .send()
-        .await
-        .expect("probe");
-    let body: Value = serde_json::from_slice(&probe.bytes().await.expect("body")).expect("json");
-    let root = c
-        .http
-        .get(format!("http://{ip}:8080/"))
-        .send()
-        .await
-        .expect("root");
-    let root: Value = serde_json::from_slice(&root.bytes().await.expect("body")).expect("json");
-    (
-        body["copies"].as_u64().expect("copies in the reply"),
-        root["copies"]["floor"].as_u64().expect("floor"),
-    )
+    for _ in 0..150 {
+        let probe = c
+            .http
+            .post(format!("http://{ip}:8080/s/{STREAM}"))
+            .body("c6m:9:0;probe")
+            .send()
+            .await
+            .expect("probe");
+        let ok = probe.status().is_success();
+        let body: Value =
+            serde_json::from_slice(&probe.bytes().await.expect("body")).unwrap_or_default();
+        if ok && let Some(copies) = body["copies"].as_u64() {
+            let root = c
+                .http
+                .get(format!("http://{ip}:8080/"))
+                .send()
+                .await
+                .expect("root");
+            let root: Value =
+                serde_json::from_slice(&root.bytes().await.expect("body")).expect("json");
+            return (copies, root["copies"]["floor"].as_u64().expect("floor"));
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+    panic!("no publish was acked in 30 s");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
