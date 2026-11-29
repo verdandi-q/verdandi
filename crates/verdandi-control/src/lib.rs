@@ -18,6 +18,7 @@ const ELECTION_TICK: usize = 4;
 const HEARTBEAT_TICK: usize = 1;
 const SNAPSHOT_EVERY: u64 = 1_000;
 const MAX_MESSAGE_BYTES: u64 = 1 << 20;
+const REACHABLE_LAG: u64 = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -274,7 +275,7 @@ impl Meta {
                 {
                     return;
                 }
-                s.isr = isr;
+                s.isr = isr.clone();
             }
             Command::Leader {
                 segment,
@@ -591,7 +592,7 @@ impl Control {
         config.election_tick = ELECTION_TICK;
         config.heartbeat_tick = HEARTBEAT_TICK;
         config.max_size_per_msg = MAX_MESSAGE_BYTES;
-        config.min_election_tick = ELECTION_TICK + (id as usize % ELECTION_TICK);
+        config.min_election_tick = ELECTION_TICK + ((id as usize % 5) * 3);
         config.max_election_tick = config.min_election_tick + 1;
         config.pre_vote = true;
         config.check_quorum = true;
@@ -645,6 +646,18 @@ impl Control {
                 .prs()
                 .get(id)
                 .is_some_and(|p| p.matched >= self.node.raft.raft_log.committed)
+    }
+
+    pub fn reachable(&self, id: u64) -> bool {
+        if !self.is_leader() {
+            return false;
+        }
+        let last = self.node.raft.raft_log.last_index();
+        self.node
+            .raft
+            .prs()
+            .get(id)
+            .is_some_and(|p| p.matched + REACHABLE_LAG >= last)
     }
 
     pub fn campaign(&mut self) -> raft::Result<()> {

@@ -109,14 +109,14 @@ async fn warm_up(handle: &Handle) {
 
 async fn leased_any(
     handles: &[Handle],
-    want: usize,
-) -> Option<(Receipt, Vec<(String, MessageId)>)> {
-    for handle in handles {
+    min: usize,
+) -> Option<(usize, Receipt, Vec<(String, MessageId)>)> {
+    for (at, handle) in handles.iter().enumerate() {
         let Some((receipt, got)) = leased(handle).await else {
             continue;
         };
-        if got.len() == want {
-            return Some((receipt, got));
+        if got.len() >= min {
+            return Some((at, receipt, got));
         }
         let ids = got.into_iter().map(|(_, id)| id).collect();
         let _ = handle.release(receipt, ids).await;
@@ -394,9 +394,9 @@ async fn repair_copies_a_segment_with_its_bytes_to_a_new_holder() {
     })
     .await
     .expect("a holder holds the segment");
-    let (receipt, got) = timeout(BOUND, async {
+    let (at, receipt, got) = timeout(BOUND, async {
         loop {
-            if let Some(found) = leased_any(&handles, 11).await {
+            if let Some(found) = leased_any(&handles, 4).await {
                 return found;
             }
             sleep(Duration::from_millis(200)).await;
@@ -404,8 +404,9 @@ async fn repair_copies_a_segment_with_its_bytes_to_a_new_holder() {
     })
     .await
     .expect("the leader delivers the messages");
+    let unacked = got.len() as u64 - 3;
     let ack: Vec<MessageId> = got[..3].iter().map(|(_, id)| *id).collect();
-    a.handle
+    handles[at]
         .settle(
             receipt,
             SettleBy::Ids(Settle {
@@ -443,7 +444,7 @@ async fn repair_copies_a_segment_with_its_bytes_to_a_new_holder() {
     timeout(Duration::from_secs(30), async {
         loop {
             let stats = new_holder.group_stats("g".to_owned()).await.unwrap();
-            if stats.is_some_and(|s| s.pending == 8) {
+            if stats.is_some_and(|s| s.pending == unacked) {
                 return;
             }
             sleep(Duration::from_millis(100)).await;

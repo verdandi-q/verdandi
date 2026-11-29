@@ -270,9 +270,13 @@ impl Cluster {
         loop {
             let ips = self.running();
             let mut sets = Vec::new();
+            let mut ids = Vec::new();
             for ip in &ips {
                 if let Some(s) = status(&self.http, ip).await {
+                    ids.push(s.0);
                     sets.push(s.1);
+                } else {
+                    ids.push(0);
                 }
             }
             let agree = sets.iter().all(|m| m.len() == want && *m == sets[0]);
@@ -281,7 +285,9 @@ impl Cluster {
             }
             if started.elapsed() >= Duration::from_secs(secs) {
                 let sizes: Vec<usize> = sets.iter().map(BTreeSet::len).collect();
-                return Err(format!("not {want} members in {secs} s: sizes {sizes:?}"));
+                return Err(format!(
+                    "not {want} members in {secs} s: sizes {sizes:?} ids {ids:?} sets {sets:?}"
+                ));
             }
             sleep(Duration::from_millis(250)).await;
         }

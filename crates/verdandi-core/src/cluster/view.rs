@@ -465,8 +465,7 @@ impl View {
             .iter()
             .filter(|(disk, m)| {
                 m.entry.head.state == State::Left
-                    && m.entry.body.remaining > 0
-                    && m.entry.body.holds > 0
+                    && (m.entry.body.remaining > 0 || m.entry.body.holds > 0)
                     && !m.heard
                     && !self.is_drained(**disk)
                     && m.absent_run_ms

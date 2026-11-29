@@ -4,3 +4,5 @@ tools/.heavy.lock
 tools/.last-heavy
 .idea/
 .context-guardian
+opencode.json
+AGENTS.md

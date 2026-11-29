@@ -20,7 +20,7 @@ async fn restart_every_node_with_disks_kept_then_with_disks_lost_and_a_backup() 
         c.restarts()
     );
     let load = Load::start(&c, 4, 2, 0, 10);
-    sleep(Duration::from_secs(10)).await;
+    sleep(Duration::from_secs(30)).await;
     let rec = load.stop().await;
     eprintln!(
         "C6 ROW15a acked={} settled={}",

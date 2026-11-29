@@ -2903,14 +2903,25 @@ impl Node {
             .segments
             .iter()
             .filter(|(id, s)| {
-                s.holders.epoch > 0 && !(s.isr.contains(&s.leader) && usable(**id, s.leader))
+                s.holders.epoch > 0
+                    && !(s.isr.contains(&s.leader)
+                        && usable(**id, s.leader)
+                        && self.raft.reachable(s.leader))
             })
             .filter_map(|(id, s)| {
                 let set = s.holders.with(0, s.isr.clone());
                 let none = BTreeSet::new();
-                let leader = placement::leader(0, &set, |h| usable(*id, h), &none)
-                    .or_else(|| placement::leader(0, &set, |h| ready(*id, h), &none))
-                    .filter(|l| *l != s.leader)?;
+                let leader =
+                    placement::leader(0, &set, |h| usable(*id, h) && self.raft.reachable(h), &none)
+                        .or_else(|| {
+                            placement::leader(
+                                0,
+                                &set,
+                                |h| ready(*id, h) && self.raft.reachable(h),
+                                &none,
+                            )
+                        })
+                        .filter(|l| *l != s.leader)?;
                 Some(Command::Leader {
                     segment: *id,
                     epoch: s.leader_epoch + 1,
@@ -2975,16 +2986,10 @@ impl Node {
                 )
             })
         };
-        let all_stop = self.every_member_stops();
-        let needed = |m: u64| {
-            meta.segments.iter().any(|(id, s)| {
-                s.holders.holders.contains(&m)
-                    || s.isr.contains(&m)
-                        && !s.isr.iter().any(|h| {
-                            *h != m && meta.members.contains(h) && self.marked(now, *h, *id)
-                        })
-            })
-        };
+        let waiting = view.live().map(|(d, _)| d).any(|d| {
+            let (stop, drained, _) = flags(d);
+            !stop && !drained && (self.raft.learners().contains(&d) || !meta.members.contains(&d))
+        });
         let drops: Vec<Command> = meta
             .segments
             .values()
@@ -3000,6 +3005,16 @@ impl Node {
                     .then(|| Command::Holders(s.holders.with(me, kept)))
             })
             .collect();
+        let needed = |m: u64| {
+            meta.segments.iter().any(|(id, s)| {
+                s.isr.contains(&m)
+                    && !s
+                        .isr
+                        .iter()
+                        .any(|h| *h != m && meta.members.contains(h) && self.marked(now, *h, *id))
+            })
+        };
+        let all_stop = self.every_member_stops();
         let remove = meta.members.iter().copied().find(|m| {
             let (stop, drained, remaining) = flags(*m);
             let stop = stop && !all_stop;
@@ -3008,7 +3023,7 @@ impl Node {
                     && (stop && !needed(*m)
                         || drained && !needed(*m)
                         || self.lose.contains(m)
-                        || view.absent_since(*m).is_some_and(|t| run >= t + REPLACE_MS)
+                        || waiting && view.absent_since(*m).is_some_and(|t| run >= t + REPLACE_MS)
                         || view
                             .absent_since(*m)
                             .is_some_and(|t| run >= t + TOMBSTONE_HORIZON))
@@ -3034,6 +3049,11 @@ impl Node {
             .or(add.map(|d| (ConfChangeType::AddLearnerNode, d)))
             .filter(|_| !self.raft.pending_conf());
         if let Some((kind, member)) = change {
+            eprintln!(
+                "DBGCCHANGE me={} kind={kind:?} member={member} members={:?}",
+                self.me,
+                meta.members
+            );
             self.change(kind, member, out);
             if !self.raft.pending_conf() {
                 return true;
