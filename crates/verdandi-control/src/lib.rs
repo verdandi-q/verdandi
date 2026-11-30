@@ -9,7 +9,9 @@ use raft::{
     Config, GetEntriesContext, ProgressState, RaftState, RawNode, SnapshotStatus, StateRole,
     Storage, StorageError,
 };
+use serde::{Deserialize, Serialize};
 
+use verdandi_core::auth::{Grant, Role, TokenRecord, User};
 use verdandi_core::cluster::controller::{Floor, START};
 use verdandi_core::cluster::placement::{Groups, HolderSet};
 use verdandi_core::cluster::view::take;
@@ -19,6 +21,14 @@ const HEARTBEAT_TICK: usize = 1;
 const SNAPSHOT_EVERY: u64 = 1_000;
 const MAX_MESSAGE_BYTES: u64 = 1 << 20;
 const REACHABLE_LAG: u64 = 64;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthState {
+    pub epoch: u64,
+    pub users: BTreeMap<String, User>,
+    pub roles: BTreeMap<String, Role>,
+    pub tokens: BTreeMap<String, TokenRecord>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -38,6 +48,23 @@ pub enum Command {
         holder_epoch: u64,
         leader_epoch: u64,
         isr: BTreeSet<u64>,
+    },
+    Auth(AuthState),
+    PutUser {
+        epoch: u64,
+        user: User,
+    },
+    PutRole {
+        epoch: u64,
+        role: Role,
+    },
+    Mint {
+        epoch: u64,
+        token: TokenRecord,
+    },
+    Revoke {
+        epoch: u64,
+        id: String,
     },
 }
 
@@ -66,6 +93,12 @@ fn list(rest: &mut &[u8]) -> Option<Vec<u64>> {
         out.push(u64::from_le_bytes(take(rest)?));
     }
     Some(out)
+}
+
+fn payload<T: Serialize>(tag: u8, value: &T) -> Vec<u8> {
+    let mut out = vec![tag];
+    out.extend_from_slice(&postcard::to_allocvec(value).expect("a plain-data payload encodes"));
+    out
 }
 
 impl Command {
@@ -115,6 +148,11 @@ impl Command {
                 put(&mut out, [*segment, *holder_epoch, *leader_epoch]);
                 put_list(&mut out, isr.iter().copied());
             }
+            Command::Auth(state) => return payload(5, state),
+            Command::PutUser { epoch, user } => return payload(6, &(epoch, user)),
+            Command::PutRole { epoch, role } => return payload(7, &(epoch, role)),
+            Command::Mint { epoch, token } => return payload(8, &(epoch, token)),
+            Command::Revoke { epoch, id } => return payload(9, &(epoch, id)),
         }
         out
     }
@@ -191,6 +229,31 @@ impl Command {
                     isr: isr.into_iter().collect(),
                 }
             }
+            5 => {
+                let (state, tail) = postcard::take_from_bytes(rest).ok()?;
+                *rest = tail;
+                Command::Auth(state)
+            }
+            6 => {
+                let ((epoch, user), tail) = postcard::take_from_bytes(rest).ok()?;
+                *rest = tail;
+                Command::PutUser { epoch, user }
+            }
+            7 => {
+                let ((epoch, role), tail) = postcard::take_from_bytes(rest).ok()?;
+                *rest = tail;
+                Command::PutRole { epoch, role }
+            }
+            8 => {
+                let ((epoch, token), tail) = postcard::take_from_bytes(rest).ok()?;
+                *rest = tail;
+                Command::Mint { epoch, token }
+            }
+            9 => {
+                let ((epoch, id), tail) = postcard::take_from_bytes(rest).ok()?;
+                *rest = tail;
+                Command::Revoke { epoch, id }
+            }
             _ => return None,
         };
         rest.is_empty().then_some(command)
@@ -211,6 +274,7 @@ pub struct Meta {
     pub groups: Groups,
     pub segments: BTreeMap<u64, Segment>,
     pub floor: Floor,
+    pub auth: AuthState,
     pub version: u64,
     pub shape: u64,
 }
@@ -227,6 +291,7 @@ impl Default for Meta {
             },
             segments: BTreeMap::new(),
             floor: START,
+            auth: AuthState::default(),
             version: 0,
             shape: 0,
         }
@@ -295,9 +360,43 @@ impl Meta {
                 segment.leader_epoch = epoch;
                 segment.leader = disk;
             }
+            Command::Auth(state) if state.epoch == self.auth.epoch + 1 => self.auth = state,
+            Command::PutUser { epoch, user } if epoch == self.auth.epoch + 1 => {
+                self.auth.epoch = epoch;
+                self.auth.users.insert(user.name.clone(), user);
+            }
+            Command::PutRole { epoch, role } if epoch == self.auth.epoch + 1 => {
+                self.auth.epoch = epoch;
+                self.auth.roles.insert(role.name.clone(), role);
+            }
+            Command::Mint { epoch, token }
+                if epoch == self.auth.epoch + 1 && self.mintable(&token) =>
+            {
+                self.auth.epoch = epoch;
+                self.auth.tokens.insert(token.id.clone(), token);
+            }
+            Command::Revoke { epoch, id }
+                if epoch == self.auth.epoch + 1 && self.auth.tokens.contains_key(&id) =>
+            {
+                self.auth.epoch = epoch;
+                self.auth.tokens.remove(&id);
+            }
             _ => return,
         }
         self.version += 1;
+    }
+
+    fn mintable(&self, token: &TokenRecord) -> bool {
+        !self.auth.tokens.contains_key(&token.id)
+            && self.auth.users.get(&token.user).is_some_and(|user| {
+                let union: Vec<Grant> = user
+                    .roles
+                    .iter()
+                    .filter_map(|name| self.auth.roles.get(name))
+                    .flat_map(|role| role.grants.iter().cloned())
+                    .collect();
+                token.grants.iter().all(|grant| union.contains(grant))
+            })
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -310,6 +409,7 @@ impl Meta {
                 from: self.floor,
                 to: self.floor,
             },
+            Command::Auth(self.auth.clone()),
         ];
         for segment in self.segments.values() {
             commands.push(Command::Holders(segment.holders.clone()));
@@ -349,6 +449,7 @@ impl Meta {
             match Command::decode(frame)? {
                 Command::Groups(g) => meta.groups = g,
                 Command::Floor { to, .. } => meta.floor = to,
+                Command::Auth(a) => meta.auth = a,
                 Command::Holders(h) => {
                     let id = h.segment;
                     meta.segment(id).holders = h;
@@ -363,6 +464,7 @@ impl Meta {
                     segment.leader = disk;
                 }
                 Command::Isr { segment, isr, .. } => meta.segment(segment).isr = isr,
+                _ => {}
             }
         }
         Some(meta)
@@ -812,6 +914,7 @@ impl Control {
 mod tests {
     use super::*;
     use raft::eraftpb::MessageType;
+    use verdandi_core::auth::{Pattern, Permission};
 
     struct Rng(u64);
 
@@ -1573,6 +1676,443 @@ mod tests {
         }
         assert_eq!(Command::decode(&[]), None);
         assert_eq!(Command::decode(&[9]), None);
+    }
+
+    fn grant(permission: Permission, pattern: Pattern) -> Grant {
+        Grant {
+            permission,
+            pattern,
+        }
+    }
+
+    fn populated() -> AuthState {
+        let mut state = AuthState {
+            epoch: 3,
+            users: BTreeMap::new(),
+            roles: BTreeMap::new(),
+            tokens: BTreeMap::new(),
+        };
+        state.users.insert(
+            "ada".into(),
+            User {
+                name: "ada".into(),
+                roles: vec!["ops".into()],
+            },
+        );
+        state.roles.insert(
+            "ops".into(),
+            Role {
+                name: "ops".into(),
+                grants: vec![grant(Permission::Publish, Pattern::Stem("s/".into()))],
+            },
+        );
+        state.tokens.insert(
+            "t1".into(),
+            TokenRecord {
+                id: "t1".into(),
+                secret_hash: [7; 32],
+                user: "ada".into(),
+                grants: vec![],
+            },
+        );
+        state
+    }
+
+    #[test]
+    fn the_auth_commands_survive_encode_and_decode() {
+        let commands = [
+            Command::Auth(populated()),
+            Command::PutUser {
+                epoch: 1,
+                user: User {
+                    name: "ada".into(),
+                    roles: vec!["ops".into()],
+                },
+            },
+            Command::PutRole {
+                epoch: 2,
+                role: Role {
+                    name: "ops".into(),
+                    grants: vec![grant(Permission::Read, Pattern::Exact("s".into()))],
+                },
+            },
+            Command::Mint {
+                epoch: 3,
+                token: TokenRecord {
+                    id: "t1".into(),
+                    secret_hash: [255; 32],
+                    user: "ada".into(),
+                    grants: vec![grant(Permission::Publish, Pattern::Stem("s/".into()))],
+                },
+            },
+            Command::Revoke {
+                epoch: 4,
+                id: "t1".into(),
+            },
+        ];
+        for command in commands {
+            let bytes = command.encode();
+            assert_eq!(Command::decode(&bytes), Some(command));
+            assert_eq!(Command::decode(&bytes[..bytes.len() - 1]), None);
+            let mut long = bytes;
+            long.push(0);
+            assert_eq!(Command::decode(&long), None);
+        }
+        assert_eq!(Command::decode(&[5]), None);
+        assert_eq!(Command::decode(&[6]), None);
+    }
+
+    #[test]
+    fn the_meta_round_trip_carries_a_populated_auth_state() {
+        let mut meta = Meta::default();
+        meta.apply(Command::PutUser {
+            epoch: 1,
+            user: User {
+                name: "ada".into(),
+                roles: vec!["ops".into()],
+            },
+        });
+        meta.apply(Command::PutRole {
+            epoch: 2,
+            role: Role {
+                name: "ops".into(),
+                grants: vec![grant(Permission::Publish, Pattern::Stem("s/".into()))],
+            },
+        });
+        meta.apply(Command::Mint {
+            epoch: 3,
+            token: TokenRecord {
+                id: "t1".into(),
+                secret_hash: [7; 32],
+                user: "ada".into(),
+                grants: vec![],
+            },
+        });
+        assert_eq!(meta.auth.epoch, 3);
+        assert_eq!(Meta::decode(&meta.encode()), Some(meta));
+    }
+
+    #[test]
+    fn the_auth_epoch_rule_ignores_any_epoch_but_current_plus_one() {
+        let mut meta = Meta::default();
+        let user = || User {
+            name: "ada".into(),
+            roles: vec!["ops".into()],
+        };
+        let role = || Role {
+            name: "ops".into(),
+            grants: vec![grant(Permission::Read, Pattern::Exact("s".into()))],
+        };
+        let token = || TokenRecord {
+            id: "t1".into(),
+            secret_hash: [1; 32],
+            user: "ada".into(),
+            grants: vec![grant(Permission::Read, Pattern::Exact("s".into()))],
+        };
+        let auth = |epoch: u64| {
+            Command::Auth(AuthState {
+                epoch,
+                users: BTreeMap::from([("ada".into(), user())]),
+                roles: BTreeMap::from([("ops".into(), role())]),
+                tokens: BTreeMap::new(),
+            })
+        };
+        for epoch in [0, 2, 5] {
+            for command in [
+                auth(epoch),
+                Command::PutUser {
+                    epoch,
+                    user: user(),
+                },
+                Command::PutRole {
+                    epoch,
+                    role: role(),
+                },
+                Command::Mint {
+                    epoch,
+                    token: token(),
+                },
+                Command::Revoke {
+                    epoch,
+                    id: "t1".into(),
+                },
+            ] {
+                let before = meta.clone();
+                meta.apply(command);
+                assert_eq!(meta, before, "epoch {epoch} must be a no-op");
+            }
+        }
+        meta.apply(Command::PutUser {
+            epoch: 1,
+            user: user(),
+        });
+        assert_eq!(meta.auth.epoch, 1);
+        assert_eq!(meta.auth.users["ada"], user());
+        meta.apply(Command::PutRole {
+            epoch: 2,
+            role: role(),
+        });
+        meta.apply(Command::Mint {
+            epoch: 3,
+            token: token(),
+        });
+        assert_eq!(meta.auth.epoch, 3);
+        assert!(meta.auth.tokens.contains_key("t1"));
+        let with_token = meta.clone();
+        meta.apply(Command::Revoke {
+            epoch: 3,
+            id: "t1".into(),
+        });
+        assert_eq!(meta, with_token);
+        meta.apply(Command::Revoke {
+            epoch: 4,
+            id: "t1".into(),
+        });
+        assert_eq!(meta.auth.epoch, 4);
+        assert!(!meta.auth.tokens.contains_key("t1"));
+        meta.apply(auth(5));
+        assert_eq!(meta.auth.epoch, 5);
+        assert!(meta.auth.users.contains_key("ada"));
+        assert!(meta.auth.roles.contains_key("ops"));
+        let set = meta.clone();
+        meta.apply(Command::PutUser {
+            epoch: 7,
+            user: user(),
+        });
+        assert_eq!(meta, set);
+    }
+
+    #[test]
+    fn a_mint_never_wider_than_the_role_union_is_rejected() {
+        let mut meta = Meta::default();
+        meta.apply(Command::PutUser {
+            epoch: 1,
+            user: User {
+                name: "ada".into(),
+                roles: vec!["ops".into()],
+            },
+        });
+        meta.apply(Command::PutRole {
+            epoch: 2,
+            role: Role {
+                name: "ops".into(),
+                grants: vec![grant(Permission::Publish, Pattern::Stem("s/".into()))],
+            },
+        });
+        meta.apply(Command::Mint {
+            epoch: 3,
+            token: TokenRecord {
+                id: "t1".into(),
+                secret_hash: [2; 32],
+                user: "ada".into(),
+                grants: vec![grant(Permission::Publish, Pattern::Stem("s/".into()))],
+            },
+        });
+        assert!(meta.auth.tokens.contains_key("t1"));
+        let before = meta.clone();
+        meta.apply(Command::Mint {
+            epoch: 4,
+            token: TokenRecord {
+                id: "t2".into(),
+                secret_hash: [3; 32],
+                user: "ada".into(),
+                grants: vec![grant(Permission::Destroy, Pattern::Exact("s/x".into()))],
+            },
+        });
+        assert_eq!(meta, before);
+        meta.apply(Command::Mint {
+            epoch: 4,
+            token: TokenRecord {
+                id: "t2".into(),
+                secret_hash: [3; 32],
+                user: "ada".into(),
+                grants: vec![],
+            },
+        });
+        assert!(meta.auth.tokens.contains_key("t2"));
+    }
+
+    #[test]
+    fn a_mint_refuses_a_taken_id_an_unknown_user_and_a_missing_role() {
+        let mut meta = Meta::default();
+        meta.apply(Command::PutUser {
+            epoch: 1,
+            user: User {
+                name: "ada".into(),
+                roles: vec!["ops".into()],
+            },
+        });
+        meta.apply(Command::PutRole {
+            epoch: 2,
+            role: Role {
+                name: "ops".into(),
+                grants: vec![grant(Permission::Publish, Pattern::Stem("s/".into()))],
+            },
+        });
+        meta.apply(Command::Mint {
+            epoch: 3,
+            token: TokenRecord {
+                id: "t1".into(),
+                secret_hash: [2; 32],
+                user: "ada".into(),
+                grants: vec![],
+            },
+        });
+        let before = meta.clone();
+        meta.apply(Command::Mint {
+            epoch: 4,
+            token: TokenRecord {
+                id: "t1".into(),
+                secret_hash: [9; 32],
+                user: "ada".into(),
+                grants: vec![],
+            },
+        });
+        assert_eq!(meta, before);
+        meta.apply(Command::Mint {
+            epoch: 4,
+            token: TokenRecord {
+                id: "t2".into(),
+                secret_hash: [9; 32],
+                user: "bob".into(),
+                grants: vec![],
+            },
+        });
+        assert_eq!(meta, before);
+        meta.apply(Command::PutUser {
+            epoch: 4,
+            user: User {
+                name: "lee".into(),
+                roles: vec!["ghost".into()],
+            },
+        });
+        meta.apply(Command::Mint {
+            epoch: 5,
+            token: TokenRecord {
+                id: "t3".into(),
+                secret_hash: [9; 32],
+                user: "lee".into(),
+                grants: vec![grant(Permission::Read, Pattern::Exact("s".into()))],
+            },
+        });
+        meta.apply(Command::Mint {
+            epoch: 5,
+            token: TokenRecord {
+                id: "t3".into(),
+                secret_hash: [9; 32],
+                user: "lee".into(),
+                grants: vec![],
+            },
+        });
+        assert!(meta.auth.tokens.contains_key("t3"));
+    }
+
+    #[test]
+    fn a_revoke_removes_and_refuses_a_stale_or_unknown_id() {
+        let mut meta = Meta::default();
+        meta.apply(Command::PutUser {
+            epoch: 1,
+            user: User {
+                name: "ada".into(),
+                roles: vec!["ops".into()],
+            },
+        });
+        meta.apply(Command::PutRole {
+            epoch: 2,
+            role: Role {
+                name: "ops".into(),
+                grants: vec![grant(Permission::Publish, Pattern::Stem("s/".into()))],
+            },
+        });
+        meta.apply(Command::Mint {
+            epoch: 3,
+            token: TokenRecord {
+                id: "t1".into(),
+                secret_hash: [2; 32],
+                user: "ada".into(),
+                grants: vec![],
+            },
+        });
+        let before = meta.clone();
+        meta.apply(Command::Revoke {
+            epoch: 4,
+            id: "zz".into(),
+        });
+        assert_eq!(meta, before);
+        meta.apply(Command::Revoke {
+            epoch: 3,
+            id: "t1".into(),
+        });
+        assert_eq!(meta, before);
+        meta.apply(Command::Revoke {
+            epoch: 4,
+            id: "t1".into(),
+        });
+        assert_eq!(meta.auth.epoch, 4);
+        assert!(!meta.auth.tokens.contains_key("t1"));
+        meta.apply(Command::Revoke {
+            epoch: 5,
+            id: "t1".into(),
+        });
+        assert_eq!(meta.auth.epoch, 4);
+    }
+
+    #[test]
+    fn the_model_types_survive_postcard() {
+        let state = populated();
+        let bytes = postcard::to_allocvec(&state).unwrap();
+        assert_eq!(postcard::from_bytes::<AuthState>(&bytes).unwrap(), state);
+        for pattern in [
+            Pattern::Exact("s".into()),
+            Pattern::Stem("s/".into()),
+            Pattern::parse("s/*").unwrap(),
+        ] {
+            let bytes = postcard::to_allocvec(&pattern).unwrap();
+            assert_eq!(postcard::from_bytes::<Pattern>(&bytes).unwrap(), pattern);
+        }
+        assert_eq!(Pattern::parse("*"), None);
+        for grants in [
+            vec![],
+            vec![
+                grant(Permission::Publish, Pattern::Exact("s".into())),
+                grant(Permission::Consume, Pattern::Stem("q/".into())),
+            ],
+        ] {
+            let grant_bytes = postcard::to_allocvec(&grants).unwrap();
+            assert_eq!(
+                postcard::from_bytes::<Vec<Grant>>(&grant_bytes).unwrap(),
+                grants
+            );
+        }
+        let token = TokenRecord {
+            id: "t9".into(),
+            secret_hash: core::array::from_fn(|i| i as u8),
+            user: "ada".into(),
+            grants: vec![grant(Permission::Nodes, Pattern::Stem("n/".into()))],
+        };
+        let token_bytes = postcard::to_allocvec(&token).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<TokenRecord>(&token_bytes).unwrap(),
+            token
+        );
+    }
+
+    #[test]
+    fn restore_carries_auth_through_saved() {
+        let mut ctl = solo();
+        ctl.propose(&Command::PutUser {
+            epoch: 1,
+            user: User {
+                name: "ada".into(),
+                roles: vec!["ops".into()],
+            },
+        })
+        .unwrap();
+        ctl.drain().unwrap();
+        let restored = Control::restore(1, ctl.save().unwrap()).unwrap();
+        assert_eq!(restored.meta.auth.epoch, 1);
+        assert!(restored.meta.auth.users.contains_key("ada"));
+        assert_eq!(restored.meta, ctl.meta);
     }
 
     #[test]

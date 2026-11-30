@@ -93,6 +93,27 @@ Name the stream twice. There is no undo. The call also deletes its dead streams.
 The reply: {"deleted":"orders","up_to":"..."}
 GET / lists the stream and its dead streams until compaction removes their data.
 
+AUTH (cluster mode)
+A cluster with auth needs a bearer token on every client call:
+  Authorization: Bearer {token}
+The administrator token comes from verdandi keygen and does everything.
+A token belongs to a user. A user has roles, and a role is a list of grants.
+A grant is a permission and a stream pattern, such as Publish and orders*.
+The permissions are Publish, Read, Consume, Manage, Destroy, Users, Tokens, Nodes.
+A write that the token does not allow gets 403. A read or a take that it does
+not allow gets 404, the same as a stream or a group that does not exist.
+GET /whoami shows the caller, its roles and its effective grants.
+GET /s/_auth shows the users, roles and tokens of the cluster. Needs Users.
+GET /tokens lists the tokens, POST /tokens mints one, DELETE /tokens/{id} revokes.
+A mint names the user and, no wider than its roles, the grants of the token:
+  POST /tokens {"user":"alice","grants":[{"permission":"Publish","pattern":"orders*"}]}
+The reply gives the full token string once: {"id":"...","token":"vdq_pat_..."}.
+PUT /u/{user} and PATCH /u/{user} store a user wholesale: {"roles":["writer"]}.
+DELETE /u/{user} removes the user. The same four verbs manage /roles/{role}:
+  PUT /roles/{role} {"grants":[{"permission":"Read","pattern":"orders*"}]}
+Every call on /u and /roles needs the Users permission, for /roles too.
+The /n/ routes and GET /s/_vd.status still take the cluster key as the bearer.
+
 STATUS
   curl http://{host}/
   curl http://{host}/openapi.json
@@ -108,8 +129,9 @@ Every error body from a route is JSON: {"error":"what is wrong","next":"what to 
 201 accepted.
 204 no work. The wait ended.
 400 the request is not valid.
+401 no token, or a token that does not exist. Send Authorization: Bearer <token>.
 403 open mode refuses this request. Use an IP address as the Host, or a client that is not a browser.
-404 no route has this path, or the group does not exist.
+404 no route has this path, or a stream or group does not exist.
 405 the path does not accept this method.
 408 the request body did not arrive in 60 seconds.
 409 the receipt is stale or does not hold the id, the group changed, or a replay is not yet durable. Read next.

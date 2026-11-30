@@ -1,15 +1,17 @@
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::Extension;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
+use verdandi_core::auth::{TokenRecord, admin_token, hash_secret, parse};
 use verdandi_net::{Hello, open};
 
+use crate::auth::{AuthFn, ProposeFn, RandomFn};
 use crate::error::Fail;
 
 pub const SKEW_MS: u64 = 30_000;
@@ -34,6 +36,10 @@ pub struct Cluster {
     pub(crate) scale: Option<Box<dyn Fn() -> (usize, u8) + Send + Sync>>,
     pub(crate) copies: Option<CopiesFn>,
     pub(crate) pressure: Option<PressureFn>,
+    pub(crate) auth: Option<AuthFn>,
+    pub(crate) propose: Option<ProposeFn>,
+    pub(crate) random: Option<RandomFn>,
+    admin: OnceLock<TokenRecord>,
 }
 
 pub struct Health {
@@ -58,6 +64,10 @@ impl Cluster {
             scale: None,
             copies: None,
             pressure: None,
+            auth: None,
+            propose: None,
+            random: None,
+            admin: OnceLock::new(),
         }
     }
 
@@ -89,6 +99,33 @@ impl Cluster {
     pub fn with_peers(mut self, peers: PeersFn) -> Cluster {
         self.peers = Some(peers);
         self
+    }
+
+    pub fn with_auth(mut self, auth: AuthFn) -> Cluster {
+        self.auth = Some(auth);
+        self
+    }
+
+    pub fn with_propose(mut self, propose: ProposeFn) -> Cluster {
+        self.propose = Some(propose);
+        self
+    }
+
+    pub fn with_random(mut self, random: RandomFn) -> Cluster {
+        self.random = Some(random);
+        self
+    }
+
+    pub(crate) fn admin(&self) -> &TokenRecord {
+        self.admin.get_or_init(|| {
+            let (_, secret) = parse(&admin_token(&self.key)).expect("the admin token parses");
+            TokenRecord {
+                id: "admin".to_owned(),
+                secret_hash: hash_secret(&secret),
+                user: "admin".to_owned(),
+                grants: Vec::new(),
+            }
+        })
     }
 
     pub(crate) fn accept(&self, sealed: &[u8]) -> Result<Hello, Fail> {

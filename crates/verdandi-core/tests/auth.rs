@@ -295,3 +295,18 @@ fn the_admin_passes_everything() {
     let forged = auth::format("admin", &forged_secret);
     assert!(Principal::resolve(&[], &[], &tokens, &forged).is_none());
 }
+
+#[test]
+fn the_admin_secret_for_a_fixed_key_is_pinned() {
+    let key = b"0123456789abcdef0123456789abcdef";
+    let token = auth::admin_token(key);
+    let (id, secret) = auth::parse(&token).unwrap();
+    assert_eq!(id, "admin");
+    assert_eq!(
+        secret,
+        [
+            0xb9, 0x22, 0x02, 0xdc, 0x6a, 0x7b, 0x04, 0x0b, 0xca, 0x29, 0x7d, 0x09, 0x54, 0xb5,
+            0xe7, 0x77, 0x40, 0x90, 0x5b, 0xe2, 0x65, 0x8f, 0xff, 0xac,
+        ]
+    );
+}

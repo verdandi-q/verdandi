@@ -9,3 +9,5 @@ publish.workspace = true
 verdandi-core = { path = "../verdandi-core" }
 raft = { version = "0.7", default-features = false, features = ["protobuf-codec"] }
 slog = "2"
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", default-features = false, features = ["alloc"] }

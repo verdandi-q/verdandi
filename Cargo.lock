@@ -2366,7 +2366,9 @@ dependencies = [
 name = "verdandi-control"
 version = "0.1.0"
 dependencies = [
+ "postcard",
  "raft",
+ "serde",
  "slog",
  "verdandi-core",
 ]

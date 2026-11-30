@@ -1,9 +1,12 @@
+use std::sync::Arc;
+
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use utoipa::OpenApi;
 
+use crate::auth;
 use crate::error::{ErrorBody, Fail};
-use crate::{Node, groups, publish, ready, root, settle, streams, take};
+use crate::{Cluster, Node, groups, publish, ready, root, settle, streams, take};
 
 #[derive(OpenApi)]
 #[openapi(paths(
@@ -23,6 +26,24 @@ use crate::{Node, groups, publish, ready, root, settle, streams, take};
 ))]
 struct Api;
 
+#[derive(OpenApi)]
+#[openapi(paths(
+    auth::whoami,
+    auth::view,
+    auth::list,
+    auth::mint,
+    auth::revoke,
+    auth::get_user,
+    auth::put_user,
+    auth::patch_user,
+    auth::delete_user,
+    auth::get_role,
+    auth::put_role,
+    auth::patch_role,
+    auth::delete_role,
+))]
+struct Auth;
+
 #[utoipa::path(
     get,
     path = "/openapi.json",
@@ -33,7 +54,14 @@ struct Api;
         (status = 503, description = "The node is recovering its data", body = ErrorBody),
     )
 )]
-pub async fn openapi(State(node): State<Node>) -> Result<Json<utoipa::openapi::OpenApi>, Fail> {
+pub async fn openapi(
+    State(node): State<Node>,
+    cluster: Option<Extension<Arc<Cluster>>>,
+) -> Result<Json<utoipa::openapi::OpenApi>, Fail> {
     ready(&node)?;
-    Ok(Json(Api::openapi()))
+    let mut api = Api::openapi();
+    if cluster.is_some_and(|cluster| cluster.auth.is_some()) {
+        api.merge(Auth::openapi());
+    }
+    Ok(Json(api))
 }

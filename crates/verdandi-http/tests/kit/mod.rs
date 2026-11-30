@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use reqwest::header::HeaderMap;
-use reqwest::{Body, Client, RequestBuilder, StatusCode};
+use reqwest::{Body, Client, Method, RequestBuilder, StatusCode};
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -12,6 +12,7 @@ use tokio::task::JoinHandle;
 use tracing::Level;
 use tracing::subscriber::DefaultGuard;
 use tracing_subscriber::fmt::MakeWriter;
+use verdandi_http::Cluster;
 use verdandi_store::engine::{Engine, Error, Handle, OsRandom, Random, TestClock};
 use verdandi_store::fs::{Fs, RealFs};
 
@@ -59,15 +60,30 @@ pub async fn start_as<F: Fs + Clone>(
     clock: &TestClock,
     random: Box<dyn Random>,
 ) -> Node {
+    start_full(fs, dir, clock, random, None).await
+}
+
+pub async fn start_cluster(dir: &Path, clock: &TestClock, cluster: Option<Arc<Cluster>>) -> Node {
+    start_full(RealFs, dir, clock, Box::new(OsRandom), cluster).await
+}
+
+async fn start_full<F: Fs + Clone>(
+    fs: F,
+    dir: &Path,
+    clock: &TestClock,
+    random: Box<dyn Random>,
+    cluster: Option<Arc<Cluster>>,
+) -> Node {
     let (engine, handle) = Engine::open(fs, dir, Arc::new(clock.clone()), random)
         .await
         .expect("open");
     let engine = tokio::spawn(engine.run());
     let probe = handle.clone();
     let (listener, url) = listen().await;
-    let server = tokio::spawn(verdandi_http::serve(
+    let server = tokio::spawn(verdandi_http::serve_with(
         listener,
         Arc::new(OnceLock::from(handle)),
+        cluster,
         std::future::pending(),
     ));
     Node {
@@ -101,6 +117,14 @@ impl Node {
 
     pub fn delete(&self, path: &str) -> RequestBuilder {
         self.http.delete(format!("{}{path}", self.url))
+    }
+
+    pub fn request(&self, method: Method, path: &str, token: Option<&str>) -> RequestBuilder {
+        let mut request = self.http.request(method, format!("{}{path}", self.url));
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        request
     }
 
     pub async fn stop(self) {
