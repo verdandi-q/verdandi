@@ -23,4 +23,13 @@ unknown-git = "deny"
 ignore = [
     { id = "RUSTSEC-2024-0437", reason = "protobuf 2 via raft 0.7; parses only frames from peers authenticated by the cluster key; see plans/hardening.md" },
     { id = "RUSTSEC-2025-0057", reason = "fxhash via raft 0.7; unmaintained, no known flaw; see plans/hardening.md" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; transitive, no fixed release exists; see plans/hardening.md" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime unmaintained; transitive, no fixed release exists; see plans/hardening.md" },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 is the latest release; the AVX-512 backend bug does not reach the noise handshake on this target; see plans/hardening.md" },
+    { id = "RUSTSEC-2026-0486", reason = "xattr unsound only with zero-length buffers; reached via tar for backup, which never passes one; see plans/hardening.md" },
+    { id = "RUSTSEC-2026-0592", reason = "url stack overflow needs a nested blob: URL; reqwest targets never parse blob: URLs; see plans/hardening.md" },
+    { id = "RUSTSEC-2026-0391", reason = "zstd 0.14.5 (zstd-sys 1.6.0) deterministically breaks backup rehydration, so the bump was reverted; seekable decompression is only called with offsets from our own file footer; see plans/hardening.md" },
+    { id = "RUSTSEC-2026-0398", reason = "zstd 0.14.5 regresses backup rehydration, bump reverted; we only decompress frames written by the same codec, no legacy frames; see plans/hardening.md" },
+    { id = "RUSTSEC-2026-0403", reason = "zstd-safe keyed copy of the legacy-frame advisory; we only decompress frames written by the same codec; see plans/hardening.md" },
+    { id = "RUSTSEC-2026-0410", reason = "zstd wasm allocator shim; this workspace does not build wasm targets; see plans/hardening.md" },
 ]

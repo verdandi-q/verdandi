@@ -56,6 +56,7 @@ const QUIET: Duration = Duration::from_secs(3);
 const SPLIT_LOG: Duration = Duration::from_secs(60);
 const COPY_WAIT: Duration = Duration::from_secs(3);
 const COPY_TRIES: u32 = 5;
+const COPY_COOL: Duration = Duration::from_secs(3);
 const COPY_EXTRA: Duration = Duration::from_secs(30);
 
 pub fn own_id(dir: &Path) -> Result<u64> {
@@ -267,6 +268,7 @@ struct Data {
     handle: Handle,
     copies: BTreeMap<(u64, u64), Transfer>,
     extra: BTreeMap<(u64, u64), Instant>,
+    cool: BTreeMap<(u64, u64), Instant>,
     hook: UnboundedReceiver<(SegmentId, u64, Vec<u8>)>,
     segs: BTreeMap<SegmentId, Seg>,
     ids: BTreeMap<u64, SegmentId>,
@@ -600,6 +602,7 @@ impl Driver {
                     handle,
                     copies: BTreeMap::new(),
                     extra: BTreeMap::new(),
+                    cool: BTreeMap::new(),
                     hook,
                     segs: BTreeMap::new(),
                     ids,
@@ -1410,6 +1413,13 @@ impl Driver {
         let Some(data) = &mut self.data else {
             return false;
         };
+        if data
+            .cool
+            .get(&(id, to))
+            .is_some_and(|at| *at > Instant::now())
+        {
+            return false;
+        }
         if data.copies.contains_key(&(id, to)) {
             return false;
         }
@@ -1441,12 +1451,12 @@ impl Driver {
         copy.sent = None;
         if ok {
             copy.next = copy.after;
-            copy.fails = 0;
         } else {
             copy.next = 0;
             copy.fails += 1;
         }
         if copy.fails >= COPY_TRIES {
+            data.cool.insert(key, Instant::now() + COPY_COOL);
             data.copies.remove(&key);
         } else {
             self.pump(key).await?;
@@ -1587,9 +1597,11 @@ impl Driver {
     }
 
     async fn copy_timeouts(&mut self) -> Result<()> {
+        let now = Instant::now();
         let Some(data) = &mut self.data else {
             return Ok(());
         };
+        data.cool.retain(|_, at| *at > now);
         let mut again = Vec::new();
         data.copies.retain(|key, copy| {
             if copy.sent.is_none_or(|(_, at)| at.elapsed() < COPY_WAIT) {
@@ -2329,10 +2341,10 @@ mod tests {
             .unwrap();
         let second = driver.node.view.latest().clone();
         assert!(
-            second.holds > first.holds,
+            first.disk_free - second.disk_free >= 16 << 20,
             "{} {}",
-            second.holds,
-            first.holds
+            first.disk_free,
+            second.disk_free
         );
         assert_eq!(second.disk_total, first.disk_total);
         driver.net.stop();

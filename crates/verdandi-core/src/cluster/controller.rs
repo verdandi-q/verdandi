@@ -449,7 +449,10 @@ mod tests {
     }
 
     fn leave(view: &mut View, disk: u64, remaining: u32, run_ms: u64) {
-        set(view, disk, run_ms, |b| b.remaining = remaining);
+        set(view, disk, run_ms, |b| {
+            b.remaining = remaining;
+            b.holds = 0;
+        });
         let head = view.entry(disk).expect("member").head;
         view.merge(
             &[Update {

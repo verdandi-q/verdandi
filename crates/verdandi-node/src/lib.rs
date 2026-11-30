@@ -12,8 +12,8 @@ use verdandi_core::cluster::placement::{self, Candidate, Groups, HolderSet};
 use verdandi_core::cluster::repair::{self, Held, Want};
 use verdandi_core::cluster::steer::{self, Hold};
 use verdandi_core::cluster::view::{
-    Body, GOSSIP_MS, HEARTBEAT_MS, Head, JOIN_MS, LIFECYCLE, Line, SIGTERM, STOP_BUDGET_MS, State,
-    TOMBSTONE_HORIZON, Update, View,
+    Body, FAIL_MS, GOSSIP_MS, HEARTBEAT_MS, Head, JOIN_MS, LIFECYCLE, Line, SIGTERM,
+    STOP_BUDGET_MS, State, TOMBSTONE_HORIZON, Update, View,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -614,6 +614,7 @@ pub struct Node {
     pub fresh: Vec<(u64, u64)>,
     pub adopted_ms: u64,
     pub(crate) lose: BTreeSet<u64>,
+    pub(crate) replaced: BTreeSet<u64>,
     pub(crate) booted_ms: u64,
     pub(crate) proposed_segs: BTreeMap<(u64, u64, u64, u64), u64>,
     pub(crate) lease: BTreeMap<u64, Lease>,
@@ -745,6 +746,7 @@ impl Node {
             fresh: Vec::new(),
             adopted_ms: now,
             lose: BTreeSet::new(),
+            replaced: BTreeSet::new(),
             booted_ms: now,
             proposed_segs: BTreeMap::new(),
             lease: BTreeMap::new(),
@@ -2968,13 +2970,6 @@ impl Node {
             }
         }
         self.fall(out);
-        if !self.raft.is_leader() {
-            if let Some(leader) = self.raft.leader() {
-                out.frames
-                    .extend(self.lose.iter().map(|d| (leader, Msg::Lose(*d))));
-            }
-            return false;
-        }
         let (view, meta) = (&self.view, self.raft.meta());
         let flags = |d: u64| {
             view.entry(d).map_or((false, false, 0), |e| {
@@ -2990,6 +2985,31 @@ impl Node {
             let (stop, drained, _) = flags(d);
             !stop && !drained && (self.raft.learners().contains(&d) || !meta.members.contains(&d))
         });
+        let arm: Vec<u64> = meta
+            .members
+            .iter()
+            .copied()
+            .filter(|m| view.beat_age(*m, now).is_none_or(|a| a >= HEARTBEAT_MS))
+            .collect();
+        let keep: Vec<u64> = self
+            .replaced
+            .iter()
+            .copied()
+            .filter(|d| {
+                meta.members.contains(d) && view.beat_age(*d, now).is_none_or(|a| a >= FAIL_MS)
+            })
+            .collect();
+        self.replaced = keep.into_iter().collect();
+        if waiting {
+            self.replaced.extend(arm);
+        }
+        if !self.raft.is_leader() {
+            if let Some(leader) = self.raft.leader() {
+                out.frames
+                    .extend(self.lose.iter().map(|d| (leader, Msg::Lose(*d))));
+            }
+            return false;
+        }
         let drops: Vec<Command> = meta
             .segments
             .values()
@@ -3023,7 +3043,8 @@ impl Node {
                     && (stop && !needed(*m)
                         || drained && !needed(*m)
                         || self.lose.contains(m)
-                        || waiting && view.absent_since(*m).is_some_and(|t| run >= t + REPLACE_MS)
+                        || self.replaced.contains(m)
+                            && view.absent_since(*m).is_some_and(|t| run >= t + REPLACE_MS)
                         || view
                             .absent_since(*m)
                             .is_some_and(|t| run >= t + TOMBSTONE_HORIZON))
@@ -3049,11 +3070,6 @@ impl Node {
             .or(add.map(|d| (ConfChangeType::AddLearnerNode, d)))
             .filter(|_| !self.raft.pending_conf());
         if let Some((kind, member)) = change {
-            eprintln!(
-                "DBGCCHANGE me={} kind={kind:?} member={member} members={:?}",
-                self.me,
-                meta.members
-            );
             self.change(kind, member, out);
             if !self.raft.pending_conf() {
                 return true;

@@ -43,9 +43,9 @@ pub struct Backup {
 }
 
 impl Backup {
-    pub fn open(url: &str, key: &[u8]) -> Result<Backup> {
+    pub fn parse(url: &str) -> Result<(Arc<dyn ObjectStore>, Key)> {
         let url = reqwest::Url::parse(url).context("it is not a URL")?;
-        let (store, root): (Arc<dyn ObjectStore>, Key) = match url.scheme() {
+        Ok(match url.scheme() {
             "file" => {
                 let (store, root) =
                     object_store::parse_url(&url).context("it is not a file URL")?;
@@ -62,7 +62,11 @@ impl Backup {
                 )
             }
             other => bail!("the scheme {other}:// is not supported. Use file:// or s3://."),
-        };
+        })
+    }
+
+    pub fn open(url: &str, key: &[u8]) -> Result<Backup> {
+        let (store, root) = Self::parse(url)?;
         Ok(Backup::with_store(store, root, key))
     }
 

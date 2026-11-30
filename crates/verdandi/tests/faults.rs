@@ -32,6 +32,7 @@ impl Member {
         found: bool,
         dir: &Path,
         serves_data: bool,
+        bind: &str,
     ) -> Member {
         let me = own_id(dir).unwrap();
         let store = dir.join(if serves_data { "store" } else { "empty" });
@@ -43,7 +44,7 @@ impl Member {
         let engine = tokio::spawn(engine.run());
         let runner = Runner::launch(
             KEY,
-            "127.0.0.1:0",
+            bind,
             peers,
             found,
             dir.into(),
@@ -117,9 +118,16 @@ impl Cluster {
         size: usize,
     ) -> Cluster {
         let dirs = [tempdir(), tempdir(), tempdir()];
-        let a = Member::start(Vec::new(), true, dirs[0].path(), true).await;
-        let b = Member::start(vec![a.peer()], false, dirs[1].path(), true).await;
-        let c = Member::start(vec![a.peer(), b.peer()], false, dirs[2].path(), true).await;
+        let a = Member::start(Vec::new(), true, dirs[0].path(), true, "127.0.0.1:0").await;
+        let b = Member::start(vec![a.peer()], false, dirs[1].path(), true, "127.0.0.1:0").await;
+        let c = Member::start(
+            vec![a.peer(), b.peer()],
+            false,
+            dirs[2].path(),
+            true,
+            "127.0.0.1:0",
+        )
+        .await;
         let all: BTreeSet<u64> = [&a, &b, &c].map(|m| m.runner.id()).into();
         timeout(BOUND, async {
             while ![&a, &b, &c]
@@ -165,9 +173,9 @@ impl Cluster {
         self.members[i].take().unwrap().crash().await;
     }
 
-    async fn restart_unable_to_receive_data(&mut self, i: usize) {
+    async fn restart_unable_to_receive_data(&mut self, i: usize, bind: String) {
         let peer = self.at(0).peer();
-        let back = Member::start(vec![peer], false, self.dirs[i].path(), false).await;
+        let back = Member::start(vec![peer], false, self.dirs[i].path(), false, &bind).await;
         self.members[i] = Some(back);
     }
 
@@ -223,8 +231,9 @@ async fn readyz_answers_503_while_a_restarted_holder_lacks_a_segment_that_meta_n
     let x = c.the_other_holder().await;
     assert_eq!(c.at(x).readyz().await.0, StatusCode::OK);
 
+    let again = c.at(x).runner.addr().to_string();
     c.crash(x).await;
-    c.restart_unable_to_receive_data(x).await;
+    c.restart_unable_to_receive_data(x, again).await;
 
     let body = c.readyz_until(x, StatusCode::SERVICE_UNAVAILABLE).await;
     assert!(

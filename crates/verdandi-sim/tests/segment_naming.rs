@@ -149,28 +149,36 @@ fn a_copy_one_settle_behind_does_not_join_the_isr() {
         let (lead, behind) = (rest[0], rest[2]);
         let id = w.place(&[lead, rest[1], behind], SEGMENT_BYTES);
         w.held_repair.insert(id);
-        w.advance(10_000);
-        w.oneway.insert((lead, behind));
+        for _ in 0..10_000 / STEP_MS {
+            w.advance(STEP_MS);
+        }
+        let chief = w
+            .newest()
+            .and_then(|m| m.segments.get(&id))
+            .map(|s| s.leader)
+            .filter(|l| *l != behind)
+            .expect("a segment leader");
+        w.oneway.insert((chief, behind));
         for _ in 0..24 {
             w.settle();
             w.advance(STEP_MS);
         }
         assert!(!isr_of(&w, id).contains(&behind), "seed {seed}");
         let epoch = w.newest().map_or(0, |m| m.segments[&id].leader_epoch);
-        let old = w.segments[&id].marks[&lead];
-        w.inject(behind, lead, Msg::SegAsk(id, epoch));
+        let old = w.segments[&id].marks[&chief];
+        w.inject(behind, chief, Msg::SegAsk(id, epoch));
         w.advance(STEP_MS);
         while w.settled.get(&id).copied().unwrap_or(0) <= old {
             w.settle();
             w.advance(STEP_MS);
         }
-        w.inject(behind, lead, Msg::Copied(id, behind, old, false));
+        w.inject(behind, chief, Msg::Copied(id, behind, old, false));
         for _ in 0..8 {
             w.advance(STEP_MS);
             assert!(
                 !isr_of(&w, id).contains(&behind),
                 "seed {seed}: a copy at {old} joined the isr, the leader is at {}",
-                w.segments[&id].marks[&lead]
+                w.segments[&id].marks[&chief]
             );
         }
     }

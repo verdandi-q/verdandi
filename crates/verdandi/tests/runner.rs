@@ -80,13 +80,19 @@ async fn three_runners_elect_one_leader_and_join() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restarted_runner_keeps_its_id_and_state_and_rejoins() {
     let dirs = [tempdir(), tempdir(), tempdir()];
-    let a = Runner::start(KEY, "127.0.0.1:0", Vec::new(), true, dirs[0].path().into())
-        .await
-        .unwrap();
+    let a = Runner::start(
+        KEY,
+        "127.0.0.1:41871",
+        Vec::new(),
+        true,
+        dirs[0].path().into(),
+    )
+    .await
+    .unwrap();
     let pa = (a.id(), a.addr().to_owned());
     let b = Runner::start(
         KEY,
-        "127.0.0.1:0",
+        "127.0.0.1:41872",
         vec![pa.clone()],
         false,
         dirs[1].path().into(),
@@ -96,7 +102,7 @@ async fn a_restarted_runner_keeps_its_id_and_state_and_rejoins() {
     let pb = (b.id(), b.addr().to_owned());
     let c = Runner::start(
         KEY,
-        "127.0.0.1:0",
+        "127.0.0.1:41873",
         vec![pa.clone(), pb.clone()],
         false,
         dirs[2].path().into(),
@@ -110,7 +116,7 @@ async fn a_restarted_runner_keeps_its_id_and_state_and_rejoins() {
     c.stop().await;
     let c = Runner::start(
         KEY,
-        "127.0.0.1:0",
+        "127.0.0.1:41873",
         vec![pa, pb],
         true,
         dirs[2].path().into(),

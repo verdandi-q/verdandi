@@ -122,6 +122,7 @@ async fn take(handle: &Handle) -> bool {
 async fn a_notice_starts_the_copy_away_while_the_node_serves(
     path: &'static str,
     notice: &'static str,
+    stops: bool,
 ) {
     let raised = Arc::new(AtomicBool::new(false));
     let url = fake(path, notice, raised.clone());
@@ -165,6 +166,12 @@ async fn a_notice_starts_the_copy_away_while_the_node_serves(
     .expect("the writer leads the segment");
     sleep(Duration::from_secs(10)).await;
     assert!(b.runner.leaders().contains(&a.runner.id()));
+    if stops {
+        assert!(
+            take(&a.handle).await,
+            "the node serves a take before the notice"
+        );
+    }
     raised.store(true, Relaxed);
     timeout(BOUND, async {
         while b.runner.leaders().contains(&a.runner.id()) {
@@ -173,7 +180,17 @@ async fn a_notice_starts_the_copy_away_while_the_node_serves(
     })
     .await
     .expect("the segment leader moves away from the signalled node");
-    assert!(take(&a.handle).await, "the node still serves a take");
+    if stops {
+        timeout(BOUND, async {
+            while a.runner.members().contains(&a.runner.id()) {
+                sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .expect("the node leaves after the termination");
+    } else {
+        assert!(take(&a.handle).await, "the node still serves a take");
+    }
     for m in [a, b, c] {
         m.engine.abort();
         drop(m.handle);
@@ -187,6 +204,7 @@ async fn a_spot_notice_starts_the_copy_away_while_the_node_serves() {
     a_notice_starts_the_copy_away_while_the_node_serves(
         "spot/instance-action",
         "{\"action\":\"terminate\"}",
+        false,
     )
     .await;
 }
@@ -196,6 +214,7 @@ async fn a_rebalance_recommendation_starts_the_copy_away_while_the_node_serves()
     a_notice_starts_the_copy_away_while_the_node_serves(
         "events/recommendations/rebalance",
         "{\"noticeTime\":\"2026-11-20T10:00:00Z\"}",
+        false,
     )
     .await;
 }
@@ -205,6 +224,7 @@ async fn a_lifecycle_termination_starts_the_copy_away_while_the_node_serves() {
     a_notice_starts_the_copy_away_while_the_node_serves(
         "autoscaling/target-lifecycle-state",
         "Terminated",
+        true,
     )
     .await;
 }

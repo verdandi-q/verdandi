@@ -262,6 +262,13 @@ impl View {
         self.members.get(&disk).and_then(|m| m.absent_run_ms)
     }
 
+    pub fn beat_age(&self, disk: u64, now_ms: u64) -> Option<u64> {
+        self.members
+            .get(&disk)
+            .filter(|m| m.entry.head.state == State::Alive)
+            .map(|m| now_ms.saturating_sub(m.rise_ms))
+    }
+
     fn is_drained(&self, disk: u64) -> bool {
         self.members
             .get(&disk)

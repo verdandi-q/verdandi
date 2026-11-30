@@ -60,6 +60,7 @@ fn backup(cluster: Option<&Cluster>) -> anyhow::Result<Option<Backup>> {
     let Some(url) = env(BACKUP)? else {
         return Ok(None);
     };
+    let (store, root) = Backup::parse(&url).with_context(|| format!("{BACKUP} is not valid"))?;
     let key = match cluster {
         Some(c) => c.key.as_bytes().to_vec(),
         None => {
@@ -67,9 +68,7 @@ fn backup(cluster: Option<&Cluster>) -> anyhow::Result<Option<Backup>> {
             verdandi::backup::open_key(Path::new("data")).context("read ./data/node-id")?
         }
     };
-    Backup::open(&url, &key)
-        .map(Some)
-        .with_context(|| format!("{BACKUP} is not valid"))
+    Ok(Some(Backup::with_store(store, root, &key)))
 }
 
 fn local_ip(url: &str) -> anyhow::Result<IpAddr> {
