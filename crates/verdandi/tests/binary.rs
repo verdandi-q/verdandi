@@ -13,6 +13,7 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
 use verdandi_http::OPEN_MODE;
+use verdandi_net::key_ok;
 
 const URL: &str = "http://127.0.0.1:8080";
 const CLUSTER: [&str; 2] = ["VERDANDI_CLUSTER_KEY", "VERDANDI_CLUSTER_URL"];
@@ -641,4 +642,35 @@ fn a_node_that_loses_to_another_cluster_exits_1_and_the_winner_keeps_running() {
     assert!(nodes[1 - loser].0.try_wait().expect("try wait").is_none());
     let log = std::fs::read_to_string(dirs[loser].path().join("stderr.log")).expect("stderr log");
     assert!(log.contains("the cluster runner stopped"), "{log}");
+}
+
+#[test]
+fn keygen_prints_a_key_that_passes_key_ok_and_the_matching_admin_token() {
+    let out = Command::new(env!("CARGO_BIN_EXE_verdandi"))
+        .arg("keygen")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run keygen");
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).expect("stdout");
+    let mut lines = stdout.lines();
+    let key = lines
+        .next()
+        .and_then(|l| l.strip_prefix("VERDANDI_CLUSTER_KEY="))
+        .expect("key line");
+    assert_eq!(key.len(), 43, "{stdout}");
+    key_ok(key.as_bytes()).expect("key_ok");
+    let token = lines
+        .next()
+        .and_then(|l| l.strip_prefix("admin token: "))
+        .expect("token line");
+    assert!(token.starts_with("vdq_pat_admin_"), "{token}");
+    assert!(verdandi_core::auth::parse(token).is_some(), "{token}");
+    assert_eq!(verdandi_core::auth::admin_token(key.as_bytes()), token);
+    assert!(lines.next().is_none());
 }

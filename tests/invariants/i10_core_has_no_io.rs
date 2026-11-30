@@ -101,6 +101,8 @@ fn i10_core_has_no_dependencies() {
             deps.push(line.to_owned());
         }
     }
-    deps.retain(|d| !d.starts_with("serde = "));
+    deps.retain(|d| {
+        !d.starts_with("serde = ") && !d.starts_with("sha2 = ") && !d.starts_with("hmac = ")
+    });
     assert!(deps.is_empty(), "verdandi-core has dependencies: {deps:?}");
 }

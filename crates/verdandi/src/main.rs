@@ -10,9 +10,10 @@ use tokio::sync::watch;
 use tracing::Level;
 use verdandi::backup::{Backup, Source};
 use verdandi::runner::{Discovery, Runner, own_id};
+use verdandi_core::auth;
 use verdandi_http::{Node, OPEN_MODE};
 use verdandi_net::key_ok;
-use verdandi_store::engine::{Engine, OsRandom, WallClock};
+use verdandi_store::engine::{Engine, OsRandom, Random, WallClock};
 use verdandi_store::fs::RealFs;
 
 #[global_allocator]
@@ -93,7 +94,21 @@ fn local_ip(url: &str) -> anyhow::Result<IpAddr> {
     Ok(socket.local_addr()?.ip())
 }
 
+fn keygen() -> anyhow::Result<()> {
+    let mut bytes = [0u8; 32];
+    OsRandom
+        .fill(&mut bytes)
+        .map_err(|_| anyhow!("the system random source failed"))?;
+    let key = auth::base64url_encode(&bytes);
+    println!("{KEY}={key}");
+    println!("admin token: {}", auth::admin_token(key.as_bytes()));
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("keygen") {
+        return keygen();
+    }
     let cluster = cluster()?;
     let backup = backup(cluster.as_ref())?;
     if cluster.is_none() {
