@@ -1,7 +1,7 @@
 use std::ops::Bound;
 
 use verdandi_core::ids::{Address, MessageId, SegmentId};
-use verdandi_core::{Generation, Reason, Record, Timing, nth_id};
+use verdandi_core::{Generation, Push, Reason, Record, Timing, nth_id};
 
 pub const MAX_STREAM_BYTES: usize = 406;
 
@@ -14,6 +14,7 @@ const TOMBSTONE: u8 = 6;
 const REDRIVE: u8 = 7;
 const KEY: u8 = 8;
 const DAMAGE: u8 = 9;
+const CONFIG: u8 = 10;
 
 const DELAY: u8 = 1;
 const EXPIRE: u8 = 2;
@@ -244,6 +245,16 @@ fn put_error(out: &mut Vec<u8>, error: &Option<String>) {
     }
 }
 
+fn put_opt_str16(out: &mut Vec<u8>, s: &Option<String>) {
+    match s {
+        Some(s) => {
+            out.push(1);
+            put_str16(out, s);
+        }
+        None => out.push(0),
+    }
+}
+
 fn put_id(out: &mut Vec<u8>, id: MessageId) {
     put_u64(out, id.ms());
     put_u64(out, id.incarnation);
@@ -398,6 +409,27 @@ fn put_control(out: &mut Vec<u8>, control: &Control) {
             put_str16(out, stream);
             put_id(out, *up_to);
         }
+        Control::Record(Record::Config {
+            group,
+            counter,
+            incarnation,
+            filter,
+            push,
+        }) => {
+            out.push(CONFIG);
+            put_str16(out, group);
+            put_u32(out, *counter);
+            put_u64(out, *incarnation);
+            put_opt_str16(out, filter);
+            match push {
+                Some(p) => {
+                    out.push(1);
+                    put_str16(out, &p.url);
+                    put_opt_str16(out, &p.token);
+                }
+                None => out.push(0),
+            }
+        }
         Control::Record(Record::Messages { .. }) => {
             unreachable!("message records are runs, not control records")
         }
@@ -481,6 +513,14 @@ impl<'a> Reader<'a> {
                 let n = self.u32()? as usize;
                 self.string(n).map(Some)
             }
+            _ => Err(Malformed),
+        }
+    }
+
+    fn opt_str16(&mut self) -> Result<Option<String>, Malformed> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => self.str16().map(Some),
             _ => Err(Malformed),
         }
     }
@@ -623,6 +663,20 @@ impl<'a> Reader<'a> {
                 stream: self.name()?,
                 up_to: self.id()?,
             },
+            CONFIG => Record::Config {
+                group: self.name()?,
+                counter: self.u32()?,
+                incarnation: self.u64()?,
+                filter: self.opt_str16()?,
+                push: match self.u8()? {
+                    0 => None,
+                    1 => Some(Push {
+                        url: self.str16()?,
+                        token: self.opt_str16()?,
+                    }),
+                    _ => return Err(Malformed),
+                },
+            },
             KEY => {
                 return Ok(Control::Key {
                     scope: self.name()?,
@@ -746,6 +800,16 @@ mod tests {
                 stream: "orders.dead.billing".to_owned(),
                 up_to: id(9, 1),
             },
+            Record::Config {
+                group: g,
+                counter: 11,
+                incarnation: 12,
+                filter: Some("value.amount = 42".to_owned()),
+                push: Some(Push {
+                    url: "https://hooks.example/x".to_owned(),
+                    token: Some("bearer".to_owned()),
+                }),
+            },
         ]
         .into_iter()
         .map(Control::Record)
@@ -841,6 +905,50 @@ mod tests {
         assert_eq!(record, 28);
         let block = 4 + RUN_ENTRY_LEN + 1 + 1_000_000 * record + control_len(&every_control()[9]);
         assert!(block <= crate::block::MAX_BLOCK - crate::block::BLOCK_HEADER_LEN);
+    }
+
+    #[test]
+    fn a_config_record_round_trips_every_option_shape() {
+        let cases = [
+            Record::Config {
+                group: "billing".to_owned(),
+                counter: 1,
+                incarnation: 2,
+                filter: None,
+                push: None,
+            },
+            Record::Config {
+                group: "billing".to_owned(),
+                counter: 3,
+                incarnation: 4,
+                filter: Some("stream ~ 'eu'".to_owned()),
+                push: None,
+            },
+            Record::Config {
+                group: "billing".to_owned(),
+                counter: 5,
+                incarnation: 6,
+                filter: Some("header.content-type = 'application/json'".to_owned()),
+                push: Some(Push {
+                    url: "https://hooks.example/send".to_owned(),
+                    token: Some("bearer".to_owned()),
+                }),
+            },
+            Record::Config {
+                group: "billing".to_owned(),
+                counter: 7,
+                incarnation: 8,
+                filter: Some(String::new()),
+                push: Some(Push {
+                    url: "http://hooks.example/send".to_owned(),
+                    token: None,
+                }),
+            },
+        ];
+        for record in cases {
+            let (body, _) = encode(&[], &[Control::Record(record.clone())]);
+            assert_eq!(decode(&body).unwrap().controls, [Control::Record(record)]);
+        }
     }
 
     #[test]

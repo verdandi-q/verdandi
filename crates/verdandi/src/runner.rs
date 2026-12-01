@@ -1499,7 +1499,8 @@ impl Driver {
                 | Record::Forget { .. }
                 | Record::ReadSet { .. }
                 | Record::Tombstone { .. }
-                | Record::Redrive { .. } => all.extend(meta.members.iter().copied()),
+                | Record::Redrive { .. }
+                | Record::Config { .. } => all.extend(meta.members.iter().copied()),
                 Record::Messages { .. } => {}
             }
         }

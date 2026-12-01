@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
 
+use crate::filter::Filter;
 use crate::ids::{Address, MessageId, SegmentId};
 use crate::lease::{Lease, Receipt};
 use crate::{
@@ -38,6 +39,18 @@ pub(crate) struct Failure {
     pub(crate) error: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Push {
+    pub url: String,
+    pub token: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Config {
+    pub filter: Option<String>,
+    pub push: Option<Push>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct GroupState {
     pub(crate) generation: Option<Generation>,
@@ -51,6 +64,9 @@ pub(crate) struct GroupState {
     pub(crate) failures: BTreeMap<Address, Failure>,
     pub(crate) redrive: BTreeMap<String, MessageId>,
     pub(crate) read_set: BTreeMap<String, Generation>,
+    pub(crate) config: Option<Config>,
+    pub(crate) config_counter: u32,
+    pub(crate) config_incarnation: u64,
 }
 
 impl GroupState {
@@ -136,6 +152,7 @@ enum Found {
     Free,
     Wait(u64),
     Dead(Reason),
+    Skip,
 }
 
 type Candidate = (Address, MessageId, String, Found);
@@ -150,8 +167,18 @@ const FIRST_ADDRESS: Address = Address {
 
 impl Core {
     pub fn take(&mut self, req: &TakeRequest<'_>, now: u64) -> (TakeOutcome, Vec<Action>) {
+        self.take_filtered(req, now, None, &mut |_| None)
+    }
+
+    pub fn take_filtered(
+        &mut self,
+        req: &TakeRequest<'_>,
+        now: u64,
+        filter: Option<&Filter>,
+        read: &mut dyn FnMut(Address) -> Option<(Vec<(String, String)>, Vec<u8>)>,
+    ) -> (TakeOutcome, Vec<Action>) {
         let generation = self.ensure_group(req.group, now);
-        let (found, left) = self.scan(req, now);
+        let (found, left) = self.scan(req, now, filter, read);
         let pressure = self.pressure;
         let mem = self.mem.entry(req.group.to_owned()).or_default();
         let group = self.state.groups.get(req.group);
@@ -182,6 +209,14 @@ impl Core {
                         stream,
                         attempt: d.count,
                     });
+                }
+                Found::Skip => {
+                    actions.push(Action::Write(Record::Ack {
+                        group: req.group.to_owned(),
+                        generation,
+                        address: at,
+                        stream,
+                    }));
                 }
                 Found::Wait(due) => {
                     mem.due.insert((due, at));
@@ -233,7 +268,13 @@ impl Core {
         (TakeOutcome::Leased { until, messages }, actions)
     }
 
-    fn scan(&self, req: &TakeRequest<'_>, now: u64) -> (Vec<Candidate>, Vec<String>) {
+    fn scan(
+        &self,
+        req: &TakeRequest<'_>,
+        now: u64,
+        filter: Option<&Filter>,
+        read: &mut dyn FnMut(Address) -> Option<(Vec<(String, String)>, Vec<u8>)>,
+    ) -> (Vec<Candidate>, Vec<String>) {
         let mut found = Vec::new();
         let mut left = Vec::new();
         let Some(g) = self.state.groups.get(req.group) else {
@@ -255,7 +296,9 @@ impl Core {
                     .range::<str, _>((Bound::Unbounded, Bound::Included(cursor))),
             );
         let limit = req.limit.max(1);
+        let cap = 4 * limit;
         let mut free = 0;
+        let mut skips = 0;
         'streams: for (stream, starts) in streams {
             let mark = if names::matches(req.selector, stream) {
                 None
@@ -300,6 +343,28 @@ impl Core {
                     let due = failure
                         .map_or(0, |f| f.not_before)
                         .max(timing.delay_until.unwrap_or(0));
+                    if let Some(f) = filter {
+                        let attempt = mem
+                            .and_then(|m| m.delivered.get(&at))
+                            .map_or(0, |d| d.count)
+                            .max(failure.map_or(0, |f| f.count))
+                            + 1;
+                        let matched = match read(at) {
+                            Some((headers, body)) => f.matches(&Self::message_document(
+                                id, stream, attempt, headers, &body,
+                            )),
+                            None => false,
+                        };
+                        if !matched {
+                            skips += 1;
+                            found.push((at, id, stream.clone(), Found::Skip));
+                            if skips == cap {
+                                left.push(stream.clone());
+                                break 'streams;
+                            }
+                            continue;
+                        }
+                    }
                     let kind = if failure.is_some_and(|f| f.count >= MAX_FAILURES) {
                         Found::Dead(Reason::Attempts)
                     } else if timing.expire_at.is_some_and(|e| e <= now) {
@@ -318,6 +383,29 @@ impl Core {
             }
         }
         (found, left)
+    }
+
+    fn message_document(
+        id: MessageId,
+        stream: &str,
+        attempt: u32,
+        headers: Vec<(String, String)>,
+        body: &[u8],
+    ) -> serde_json::Value {
+        let mut header = serde_json::Map::new();
+        for (name, value) in headers {
+            header.insert(name.to_lowercase(), serde_json::Value::String(value));
+        }
+        let mut doc = serde_json::Map::new();
+        doc.insert("id".to_owned(), serde_json::Value::from(id.to_string()));
+        doc.insert("stream".to_owned(), serde_json::Value::from(stream));
+        doc.insert("attempt".to_owned(), serde_json::Value::from(attempt));
+        doc.insert("size".to_owned(), serde_json::Value::from(body.len()));
+        doc.insert("header".to_owned(), serde_json::Value::Object(header));
+        if let Ok(value) = serde_json::from_slice(body) {
+            doc.insert("value".to_owned(), value);
+        }
+        serde_json::Value::Object(doc)
     }
 
     fn ensure_group(&mut self, group: &str, now: u64) -> Generation {
@@ -353,6 +441,41 @@ impl Core {
         }
     }
 
+    pub fn configure(
+        &mut self,
+        group: &str,
+        filter: Option<String>,
+        push: Option<Push>,
+    ) -> Option<Record> {
+        let g = self.state.groups.get(group)?;
+        g.generation?;
+        let counter = g.config_counter.saturating_add(1);
+        Some(Record::Config {
+            group: group.to_owned(),
+            counter,
+            incarnation: self.incarnation,
+            filter,
+            push,
+        })
+    }
+
+    pub(crate) fn apply_config(
+        &mut self,
+        group: &str,
+        counter: u32,
+        incarnation: u64,
+        filter: Option<String>,
+        push: Option<Push>,
+    ) {
+        let g = self.state.groups.entry(group.to_owned()).or_default();
+        if (counter, incarnation) <= (g.config_counter, g.config_incarnation) {
+            return;
+        }
+        g.config = Some(Config { filter, push });
+        g.config_counter = counter;
+        g.config_incarnation = incarnation;
+    }
+
     fn adopt(&mut self, group: &str, generation: Generation, at: u64) -> bool {
         let g = self.state.groups.entry(group.to_owned()).or_default();
         if g.forgotten.is_some_and(|f| generation <= f) {
@@ -373,6 +496,9 @@ impl Core {
                     acked_ms: g.acked_ms,
                     last_ack_ms: std::mem::take(&mut g.last_ack_ms),
                     read_set: std::mem::take(&mut g.read_set),
+                    config: g.config.clone(),
+                    config_counter: g.config_counter,
+                    config_incarnation: g.config_incarnation,
                     ..GroupState::default()
                 };
                 self.mem.entry(group.to_owned()).or_default().reset();
@@ -500,6 +626,9 @@ impl Core {
             forgotten: g.forgotten,
             last_ack_ms: std::mem::take(&mut g.last_ack_ms),
             read_set: std::mem::take(&mut g.read_set),
+            config: g.config.clone(),
+            config_counter: g.config_counter,
+            config_incarnation: g.config_incarnation,
             ..GroupState::default()
         };
         if let Some(mem) = self.mem.get_mut(group) {
@@ -577,6 +706,15 @@ impl Core {
                     group: group(),
                     generation,
                     provisional: false,
+                });
+            }
+            if let Some(config) = &g.config {
+                out.push(Record::Config {
+                    group: group(),
+                    counter: g.config_counter,
+                    incarnation: g.config_incarnation,
+                    filter: config.filter.clone(),
+                    push: config.push.clone(),
                 });
             }
             let Some(generation) = g.generation else {
@@ -876,6 +1014,48 @@ mod tests {
     fn ack_all(core: &mut Core, receipt: u128, now: u64) {
         let actions = core.ack_all(Receipt(receipt), now).unwrap();
         sync(core, actions, now);
+    }
+
+    fn take_filtered(
+        core: &mut Core,
+        group: &str,
+        selector: &str,
+        limit: usize,
+        receipt: u128,
+        now: u64,
+        filter: &Filter,
+        store: &BTreeMap<Address, (Vec<(String, String)>, Vec<u8>)>,
+    ) -> (TakeOutcome, Vec<Action>) {
+        let mut read = |at: Address| store.get(&at).cloned();
+        core.take_filtered(
+            &request(group, selector, limit, receipt),
+            now,
+            Some(filter),
+            &mut read,
+        )
+    }
+
+    fn config_record(counter: u32, incarnation: u64, filter: &str, url: Option<&str>) -> Record {
+        Record::Config {
+            group: "g".to_owned(),
+            counter,
+            incarnation,
+            filter: Some(filter.to_owned()),
+            push: url.map(|url| Push {
+                url: url.to_owned(),
+                token: None,
+            }),
+        }
+    }
+
+    fn acks_of(actions: &[Action]) -> Vec<Address> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Write(Record::Ack { address, .. }) => Some(*address),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]
@@ -1761,5 +1941,220 @@ mod tests {
         let backward = fold(&mut records.iter().rev());
         assert_eq!(forward.state(), backward.state());
         assert!(!forward.state.groups["g"].read_set.contains_key("t"));
+    }
+
+    #[test]
+    fn two_configs_fold_to_the_greater_pair_in_any_order() {
+        let low = config_record(1, INC, "stream = 'a'", Some("https://a"));
+        let high = config_record(2, 3, "stream = 'b'", None);
+        let fold = |order: &[&Record]| {
+            let mut core = Core::new(INC);
+            for record in order {
+                core.apply((*record).clone(), 1);
+            }
+            core
+        };
+        let forward = fold(&[&low, &high]);
+        let backward = fold(&[&high, &low]);
+        assert_eq!(forward.state(), backward.state());
+        assert_eq!(
+            forward.state.groups["g"].config,
+            Some(Config {
+                filter: Some("stream = 'b'".to_owned()),
+                push: None,
+            })
+        );
+        assert_eq!(forward.state.groups["g"].config_counter, 2);
+        assert_eq!(forward.state.groups["g"].config_incarnation, 3);
+    }
+
+    #[test]
+    fn a_stale_config_changes_nothing_including_the_counter() {
+        let mut core = Core::new(INC);
+        core.apply(config_record(2, 5, "stream = 'a'", Some("https://a")), 1);
+        let kept = core.state.groups["g"].config.clone();
+        core.apply(config_record(1, 9, "stream = 'b'", None), 2);
+        core.apply(config_record(2, 4, "stream = 'c'", None), 3);
+        core.apply(config_record(2, 5, "stream = 'd'", None), 4);
+        assert_eq!(core.state.groups["g"].config, kept);
+        assert_eq!(core.state.groups["g"].config_counter, 2);
+        assert_eq!(core.state.groups["g"].config_incarnation, 5);
+    }
+
+    #[test]
+    fn a_config_survives_a_snapshot() {
+        let mut core = Core::new(INC);
+        publish(&mut core, "s", addr(1, 0), 1, 1);
+        take(&mut core, "g", "s", 1, 1, 2);
+        let record = core
+            .configure(
+                "g",
+                Some("value.amount = 42".to_owned()),
+                Some(Push {
+                    url: "https://hooks.example/x".to_owned(),
+                    token: Some("t".to_owned()),
+                }),
+            )
+            .unwrap();
+        core.apply(record, 3);
+        let mut restored = Core::new(INC);
+        for record in core.snapshot() {
+            restored.apply(record, 4);
+        }
+        assert_eq!(
+            restored.state.groups["g"].config,
+            core.state.groups["g"].config
+        );
+        assert_eq!(
+            restored.state.groups["g"].config_counter,
+            core.state.groups["g"].config_counter
+        );
+        assert_eq!(
+            restored.state.groups["g"].config_incarnation,
+            core.state.groups["g"].config_incarnation
+        );
+    }
+
+    #[test]
+    fn configure_reserves_a_rising_counter_and_refuses_a_missing_group() {
+        let mut core = Core::new(INC);
+        publish(&mut core, "s", addr(1, 0), 1, 1);
+        assert_eq!(core.configure("g", None, None), None);
+        take(&mut core, "g", "s", 1, 1, 2);
+        let first = core
+            .configure("g", Some("stream = 's'".to_owned()), None)
+            .unwrap();
+        let Record::Config {
+            counter: first_counter,
+            incarnation: first_incarnation,
+            ..
+        } = &first
+        else {
+            panic!("expected a config record, got {first:?}");
+        };
+        assert_eq!((*first_counter, *first_incarnation), (1, INC));
+        core.apply(first, 3);
+        let second = core
+            .configure(
+                "g",
+                None,
+                Some(Push {
+                    url: "https://x".to_owned(),
+                    token: None,
+                }),
+            )
+            .unwrap();
+        assert!(matches!(second, Record::Config { counter: 2, .. }));
+        core.apply(second, 4);
+        let config = core.state.groups["g"].config.clone().unwrap();
+        assert_eq!(config.filter, None);
+        assert_eq!(config.push.map(|p| p.url), Some("https://x".to_owned()));
+        assert_eq!(core.state.groups["g"].config_counter, 2);
+        assert_eq!(core.configure("missing", None, None), None);
+    }
+
+    #[test]
+    fn a_filtered_take_acks_a_non_matching_message_and_hands_the_matching_one() {
+        let mut core = Core::new(INC);
+        publish(&mut core, "s", addr(1, 0), 1, 1);
+        publish(&mut core, "s", addr(1, 1), 2, 1);
+        let mut store = BTreeMap::new();
+        store.insert(
+            addr(1, 0),
+            (
+                vec![("content-type".to_owned(), "text/plain".to_owned())],
+                b"not json".to_vec(),
+            ),
+        );
+        store.insert(addr(1, 1), (Vec::new(), br#"{"amount":42}"#.to_vec()));
+        let filter = Filter::parse("value.amount = 42").unwrap();
+        let (outcome, actions) = take_filtered(&mut core, "g", "s", 10, 1, 3, &filter, &store);
+        let TakeOutcome::Leased { messages, .. } = outcome else {
+            panic!("expected the matching message, got {outcome:?}");
+        };
+        assert_eq!(ids(&messages), [id(2, 0)]);
+        assert_eq!(
+            without_reads(actions),
+            [Action::Write(Record::Ack {
+                group: "g".to_owned(),
+                generation: core.generation("g").unwrap(),
+                address: addr(1, 0),
+                stream: "s".to_owned(),
+            })]
+        );
+        let stats = core.group_stats("g", 3).unwrap();
+        assert_eq!(
+            (stats.pending, stats.in_flight, stats.dead),
+            (1, 1, 0),
+            "the skip takes no hold, so the message stays pending"
+        );
+        core.apply(
+            Record::Ack {
+                group: "g".to_owned(),
+                generation: core.generation("g").unwrap(),
+                address: addr(1, 0),
+                stream: "s".to_owned(),
+            },
+            4,
+        );
+        let stats = core.group_stats("g", 4).unwrap();
+        assert_eq!((stats.pending, stats.in_flight), (0, 1));
+    }
+
+    #[test]
+    fn a_non_json_body_is_skipped_by_a_value_filter_and_matched_by_a_header_filter() {
+        let mut core = Core::new(INC);
+        publish(&mut core, "s", addr(1, 0), 1, 1);
+        let mut store = BTreeMap::new();
+        store.insert(
+            addr(1, 0),
+            (
+                vec![("content-type".to_owned(), "text/plain".to_owned())],
+                b"not json".to_vec(),
+            ),
+        );
+        let value_filter = Filter::parse("value.amount = 42").unwrap();
+        let (outcome, actions) =
+            take_filtered(&mut core, "g", "s", 10, 1, 2, &value_filter, &store);
+        assert_eq!(outcome, TakeOutcome::NoWork { register: None });
+        assert_eq!(
+            without_reads(actions),
+            [Action::Write(Record::Ack {
+                group: "g".to_owned(),
+                generation: core.generation("g").unwrap(),
+                address: addr(1, 0),
+                stream: "s".to_owned(),
+            })]
+        );
+        let header_filter = Filter::parse("header.content-type = 'text/plain'").unwrap();
+        let (outcome, _) = take_filtered(&mut core, "g", "s", 10, 2, 2, &header_filter, &store);
+        let TakeOutcome::Leased { messages, .. } = outcome else {
+            panic!("expected the header filter to match a non-JSON body, got {outcome:?}");
+        };
+        assert_eq!(ids(&messages), [id(1, 0)]);
+    }
+
+    #[test]
+    fn a_filtered_take_stops_after_four_times_the_limit_skips() {
+        let mut core = Core::new(INC);
+        publish(&mut core, "s", addr(1, 0), 1, 6);
+        let mut store = BTreeMap::new();
+        for n in 0..6 {
+            store.insert(
+                addr(1, n),
+                (Vec::new(), format!(r#"{{"amount":{n}}}"#).into_bytes()),
+            );
+        }
+        let filter = Filter::parse("value.amount = 99").unwrap();
+        let (outcome, actions) = take_filtered(&mut core, "g", "s", 1, 1, 3, &filter, &store);
+        assert_eq!(outcome, TakeOutcome::NoWork { register: None });
+        assert_eq!(
+            acks_of(&actions),
+            [addr(1, 0), addr(1, 1), addr(1, 2), addr(1, 3)]
+        );
+        sync(&mut core, actions, 4);
+        let (outcome, actions) = take_filtered(&mut core, "g", "s", 1, 2, 5, &filter, &store);
+        assert_eq!(outcome, TakeOutcome::NoWork { register: None });
+        assert_eq!(acks_of(&actions), [addr(1, 4), addr(1, 5)]);
     }
 }

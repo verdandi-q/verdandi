@@ -1025,6 +1025,7 @@ impl Sim {
                 self.adopt(group, *generation);
             }
             Record::ReadSet { .. } => {}
+            Record::Config { .. } => {}
         }
         self.log.push((record.clone(), self.now));
         let actions = self.core.apply(record, self.now);

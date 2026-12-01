@@ -168,6 +168,7 @@ impl Core {
                         .any(|(_, starts)| starts.range(..=*up_to).any(|(_, at)| !gone(*at)))
             }
             Record::Messages { .. } => false,
+            Record::Config { .. } => false,
         }
     }
 

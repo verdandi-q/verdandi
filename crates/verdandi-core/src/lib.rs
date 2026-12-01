@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod cluster;
+pub mod filter;
 pub mod group;
 pub mod ids;
 pub mod lease;
@@ -10,6 +11,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::{Bound, RangeBounds};
 
+pub use group::{Config, Push};
 use group::{GroupMem, GroupState};
 use ids::{Address, MessageId, SegmentId};
 use lease::{Lease, Receipt};
@@ -101,6 +103,13 @@ pub enum Record {
         generation: Generation,
         stream: String,
         up_to: MessageId,
+    },
+    Config {
+        group: String,
+        counter: u32,
+        incarnation: u64,
+        filter: Option<String>,
+        push: Option<Push>,
     },
 }
 
@@ -339,6 +348,16 @@ impl Core {
                 stream,
                 up_to,
             } => self.apply_redrive(&group, generation, stream, up_to, at),
+            Record::Config {
+                group,
+                counter,
+                incarnation,
+                filter,
+                push,
+            } => {
+                self.apply_config(&group, counter, incarnation, filter, push);
+                Vec::new()
+            }
         }
     }
 
