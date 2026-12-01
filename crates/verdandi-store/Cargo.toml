@@ -10,6 +10,7 @@ verdandi-core = { path = "../verdandi-core" }
 crc32c = "0.6.8"
 ring = "0.17.14"
 rustix = { version = "1.1.5", features = ["fs", "process", "thread"] }
+serde_json = "1"
 thiserror = "2.0.18"
 tokio = { version = "1.53.2", features = ["macros", "rt", "sync", "time"] }
 

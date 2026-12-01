@@ -6,7 +6,7 @@ use std::ops::Bound;
 use std::time::{Duration, UNIX_EPOCH};
 
 use kit::{Node, Reply, START_MS, boot, call, ids, refused, start, taken};
-use reqwest::StatusCode;
+use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use verdandi_core::Reason;
 use verdandi_core::ids::MessageId;
@@ -33,6 +33,14 @@ async fn settle(node: &Node, receipt: &str, body: Value) -> Reply {
 
 async fn put(node: &Node, group: &str, body: &str) -> Reply {
     call(node.put(&format!("/g/{group}"), body.to_owned())).await
+}
+
+async fn patch(node: &Node, group: &str, body: &str) -> Reply {
+    call(
+        node.request(Method::PATCH, &format!("/g/{group}"), None)
+            .body(body.to_owned()),
+    )
+    .await
 }
 
 async fn dead_copies(node: &Node, stream: &str, probe: &str) -> Vec<Message> {
@@ -85,13 +93,13 @@ async fn provisional_group_counts_pending_in_flight_and_oldest_age_until_the_fir
     assert_eq!(leased.status, StatusCode::OK, "{}", leased.body);
     assert_eq!(
         leased.body,
-        json!({"pending": 1, "in_flight": 2, "dead": 0, "oldest_age_s": 5.0, "drain_rate": 0.0, "desired_consumers": 1, "provisional": true})
+        json!({"pending": 1, "in_flight": 2, "dead": 0, "oldest_age_s": 5.0, "drain_rate": 0.0, "desired_consumers": 1, "provisional": true, "where": null, "push": null, "token": false})
     );
     let acked = settle(&node, &receipt(&first), json!({"ack": [published[0]]})).await;
     assert_eq!(acked.status, StatusCode::OK);
     assert_eq!(
         stats(&node, "g").await.body,
-        json!({"pending": 1, "in_flight": 1, "dead": 0, "oldest_age_s": 5.0, "drain_rate": 1.0 / 60.0, "desired_consumers": 1, "provisional": false})
+        json!({"pending": 1, "in_flight": 1, "dead": 0, "oldest_age_s": 5.0, "drain_rate": 1.0 / 60.0, "desired_consumers": 1, "provisional": false, "where": null, "push": null, "token": false})
     );
     node.stop().await;
 }
@@ -246,7 +254,7 @@ async fn replay_two_at_once_settle_on_one_winner() {
     );
     assert_eq!(
         stats(&node, "g").await.body,
-        json!({"pending": 0, "in_flight": 0, "dead": 0, "oldest_age_s": 0.0, "drain_rate": 2.0 / 60.0, "desired_consumers": 0, "provisional": false})
+        json!({"pending": 0, "in_flight": 0, "dead": 0, "oldest_age_s": 0.0, "drain_rate": 2.0 / 60.0, "desired_consumers": 0, "provisional": false, "where": null, "push": null, "token": false})
     );
     node.stop().await;
 }
@@ -306,7 +314,7 @@ async fn redrive_delivers_dead_copies_again_and_a_second_death_lands_in_the_same
     assert_eq!(buried.status, StatusCode::OK, "{}", buried.body);
     assert_eq!(
         stats(&node, "g").await.body,
-        json!({"pending": 0, "in_flight": 0, "dead": 1, "oldest_age_s": 0.0, "drain_rate": 1.0 / 60.0, "desired_consumers": 0, "provisional": false})
+        json!({"pending": 0, "in_flight": 0, "dead": 1, "oldest_age_s": 0.0, "drain_rate": 1.0 / 60.0, "desired_consumers": 0, "provisional": false, "where": null, "push": null, "token": false})
     );
     let copies = dead_copies(&node, "s.dead.g", "probe1").await;
     assert_eq!(copies.len(), 1);
@@ -539,7 +547,7 @@ async fn group_stats_age_follows_the_oldest_unacked_message_and_a_stream_delete_
     assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.body);
     assert_eq!(
         stats(&node, "g").await.body,
-        json!({"pending": 0, "in_flight": 0, "dead": 0, "oldest_age_s": 0.0, "drain_rate": 1.0 / 60.0, "desired_consumers": 0, "provisional": false})
+        json!({"pending": 0, "in_flight": 0, "dead": 0, "oldest_age_s": 0.0, "drain_rate": 1.0 / 60.0, "desired_consumers": 0, "provisional": false, "where": null, "push": null, "token": false})
     );
     node.stop().await;
 }
@@ -580,5 +588,109 @@ async fn group_writes_from_another_site_get_403() {
     }
     let acked = settle(&node, &receipt(&leased), json!({"ack": published})).await;
     assert_eq!(acked.status, StatusCode::OK, "{}", acked.body);
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn patch_where_filters_the_take() {
+    let (_dir, node) = boot().await;
+    let created = put(&node, "g", r#"{"from":"-1d"}"#).await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+    let published = ids(&call(node.post("/s/s", r#"[{"n":1},{"n":2},{"n":3}]"#)).await);
+    let stored = patch(&node, "g", r#"{"where":"value.n > 1"}"#).await;
+    assert_eq!(stored.status, StatusCode::OK, "{}", stored.body);
+    assert_eq!(
+        stored.body,
+        json!({"where": "value.n > 1", "push": null, "token": false})
+    );
+    let got = take(&node, "/s/s?group=g&limit=100").await;
+    assert_eq!(taken(&got), published[1..]);
+    assert_eq!(
+        take(&node, "/s/s?group=g").await.status,
+        StatusCode::NO_CONTENT
+    );
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn patch_stores_push_and_token_but_never_echoes_the_token() {
+    let (_dir, node) = boot().await;
+    put(&node, "g", r#"{"from":"-1d"}"#).await;
+    call(node.post("/s/s", "1")).await;
+    let pushed = patch(&node, "g", r#"{"push":"https://example.com/hook"}"#).await;
+    assert_eq!(pushed.status, StatusCode::OK, "{}", pushed.body);
+    assert_eq!(
+        pushed.body,
+        json!({"where": null, "push": "https://example.com/hook", "token": false})
+    );
+    let tokened = patch(&node, "g", r#"{"token":"s3cret"}"#).await;
+    assert_eq!(tokened.status, StatusCode::OK, "{}", tokened.body);
+    assert_eq!(tokened.body["token"], json!(true));
+    assert_eq!(tokened.body["push"], json!("https://example.com/hook"));
+    assert!(
+        !String::from_utf8_lossy(&tokened.bytes).contains("s3cret"),
+        "{}",
+        tokened.body
+    );
+    let shown = stats(&node, "g").await;
+    assert_eq!(shown.body["where"], json!(null));
+    assert_eq!(shown.body["push"], json!("https://example.com/hook"));
+    assert_eq!(shown.body["token"], json!(true));
+    assert!(
+        !String::from_utf8_lossy(&shown.bytes).contains("s3cret"),
+        "{}",
+        shown.body
+    );
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn patch_with_a_bad_filter_url_or_body_gets_400_and_a_missing_group_gets_404() {
+    let (_dir, node) = boot().await;
+    put(&node, "g", r#"{"from":"-1d"}"#).await;
+    call(node.post("/s/s", "1")).await;
+    let bad_filter = patch(&node, "g", r#"{"where":"nope("}"#).await;
+    refused(&bad_filter, StatusCode::BAD_REQUEST);
+    let next = bad_filter.body["next"].as_str().expect("next");
+    for word in ["comparisons", "and", "or", "not", "parentheses", "~"] {
+        assert!(next.contains(word), "{word}: {next}");
+    }
+    refused(
+        &patch(&node, "g", r#"{"push":"ftp://x"}"#).await,
+        StatusCode::BAD_REQUEST,
+    );
+    refused(
+        &patch(&node, "g", r#"{"bogus":1}"#).await,
+        StatusCode::BAD_REQUEST,
+    );
+    refused(
+        &patch(&node, "g", r#"{"where":5}"#).await,
+        StatusCode::BAD_REQUEST,
+    );
+    refused(
+        &patch(&node, "never", r#"{"where":"value.n > 1"}"#).await,
+        StatusCode::NOT_FOUND,
+    );
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn patch_null_clears_the_filter_and_the_take_hands_the_rest() {
+    let (_dir, node) = boot().await;
+    put(&node, "g", r#"{"from":"-1d"}"#).await;
+    let a = ids(&call(node.post("/s/s", r#"{"n":1}"#)).await);
+    let b = ids(&call(node.post("/s/s", r#"{"n":2}"#)).await);
+    let stored = patch(&node, "g", r#"{"where":"value.n > 0"}"#).await;
+    assert_eq!(stored.status, StatusCode::OK, "{}", stored.body);
+    let first = take(&node, "/s/s?group=g&limit=1").await;
+    assert_eq!(taken(&first), a);
+    let cleared = patch(&node, "g", r#"{"where":null}"#).await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    assert_eq!(
+        cleared.body,
+        json!({"where": null, "push": null, "token": false})
+    );
+    let second = take(&node, "/s/s?group=g&limit=1").await;
+    assert_eq!(taken(&second), b);
     node.stop().await;
 }

@@ -80,6 +80,10 @@ Deliver messages again from a time:
   curl -X PUT -d '{"from":"-7d"}' http://{host}/g/billing
 Deliver the dead messages again:
   curl -X PUT -d '{"redrive":"dead"}' http://{host}/g/billing
+Store a filter or a push target for the group. An absent key keeps the stored value, null clears it.
+  curl -X PATCH -d '{"where":"value.total > 100"}' http://{host}/g/billing
+A message that does not match the filter is never handed to the group.
+PATCH also stores push. The reply and this call show push as the URL and token as true or false, never the token itself.
 Forget the group:
   curl -X DELETE http://{host}/g/billing
 

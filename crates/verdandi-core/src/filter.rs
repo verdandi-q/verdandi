@@ -1,11 +1,22 @@
 use std::cmp::Ordering;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::Value;
-
 const MAX_LEN: usize = 2000;
 const MAX_DEPTH: usize = 16;
 const MAX_CMP: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Scalar<'a> {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(&'a str),
+    Other,
+}
+
+pub trait Document {
+    fn field(&self, path: &[&str]) -> Scalar<'_>;
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FilterError {
@@ -42,7 +53,8 @@ enum Op {
 #[derive(Clone, Debug)]
 enum Lit {
     Str(String),
-    Num(f64),
+    Int(i64),
+    Float(f64),
     Bool(bool),
     Null,
 }
@@ -70,25 +82,6 @@ impl PartialEq for Filter {
 
 impl Eq for Filter {}
 
-impl Serialize for Filter {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&self.source)
-    }
-}
-
-impl<'de> Deserialize<'de> for Filter {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let text = String::deserialize(deserializer)?;
-        Filter::parse(&text).map_err(|e| serde::de::Error::custom(e.message()))
-    }
-}
-
 impl Filter {
     pub fn parse(text: &str) -> Result<Filter, FilterError> {
         if text.len() > MAX_LEN {
@@ -113,8 +106,8 @@ impl Filter {
         })
     }
 
-    pub fn matches(&self, message: &Value) -> bool {
-        eval(&self.tree, message)
+    pub fn matches(&self, doc: &dyn Document) -> bool {
+        eval(&self.tree, doc)
     }
 }
 
@@ -372,14 +365,21 @@ impl<'a> Parser<'a> {
                 });
             }
         }
-        let Ok(n) = self.text[start..end].parse::<f64>() else {
+        let text = &self.text[start..end];
+        if !text.contains('.')
+            && let Ok(n) = text.parse::<i64>()
+        {
+            self.pos = end;
+            return Ok(Lit::Int(n));
+        }
+        let Ok(n) = text.parse::<f64>() else {
             return Err(FilterError::Syntax {
                 at: start,
                 want: "literal",
             });
         };
         self.pos = end;
-        Ok(Lit::Num(n))
+        Ok(Lit::Float(n))
     }
 
     fn word(&mut self) -> Result<Lit, FilterError> {
@@ -404,14 +404,15 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn eval(node: &Node, doc: &Value) -> bool {
+fn eval(node: &Node, doc: &dyn Document) -> bool {
     match node {
         Node::Or(a, b) => eval(a, doc) || eval(b, doc),
         Node::And(a, b) => eval(a, doc) && eval(b, doc),
         Node::Not(a) => !eval(a, doc),
         Node::Const(b) => *b,
         Node::Cmp { path, op, lit } => {
-            let val = lookup(doc, path);
+            let path: Vec<&str> = path.iter().map(String::as_str).collect();
+            let val = doc.field(&path);
             match op {
                 Op::Eq => eq(val, lit),
                 Op::Ne => !eq(val, lit),
@@ -427,40 +428,34 @@ fn eval(node: &Node, doc: &Value) -> bool {
     }
 }
 
-fn lookup<'a>(doc: &'a Value, path: &[String]) -> Option<&'a Value> {
-    let mut current = doc;
-    for name in path {
-        current = current.as_object().and_then(|o| o.get(name))?;
-    }
-    Some(current)
-}
-
-fn eq(val: Option<&Value>, lit: &Lit) -> bool {
-    match lit {
-        Lit::Num(n) => val.and_then(Value::as_f64) == Some(*n),
-        Lit::Str(s) => val.and_then(Value::as_str) == Some(s.as_str()),
-        Lit::Bool(b) => val.and_then(Value::as_bool) == Some(*b),
-        Lit::Null => val.is_none_or(Value::is_null),
+fn eq(val: Scalar<'_>, lit: &Lit) -> bool {
+    match (val, lit) {
+        (Scalar::Int(a), Lit::Int(b)) => a == *b,
+        (Scalar::Int(a), Lit::Float(b)) => a as f64 == *b,
+        (Scalar::Float(a), Lit::Int(b)) => a == *b as f64,
+        (Scalar::Float(a), Lit::Float(b)) => a == *b,
+        (Scalar::Text(a), Lit::Str(b)) => *a == **b,
+        (Scalar::Bool(a), Lit::Bool(b)) => a == *b,
+        (Scalar::Null, Lit::Null) => true,
+        _ => false,
     }
 }
 
-fn ordered(val: Option<&Value>, lit: &Lit, want: Ordering) -> bool {
-    let ord = match lit {
-        Lit::Num(n) => val
-            .filter(|v| v.is_number())
-            .and_then(Value::as_f64)
-            .and_then(|a| a.partial_cmp(n)),
-        Lit::Str(s) => val
-            .and_then(Value::as_str)
-            .map(|a| a.as_bytes().cmp(s.as_bytes())),
+fn ordered(val: Scalar<'_>, lit: &Lit, want: Ordering) -> bool {
+    let ord = match (val, lit) {
+        (Scalar::Int(a), Lit::Int(b)) => Some(a.cmp(b)),
+        (Scalar::Int(a), Lit::Float(b)) => (a as f64).partial_cmp(b),
+        (Scalar::Float(a), Lit::Int(b)) => a.partial_cmp(&(*b as f64)),
+        (Scalar::Float(a), Lit::Float(b)) => a.partial_cmp(b),
+        (Scalar::Text(a), Lit::Str(b)) => Some(a.as_bytes().cmp(b.as_bytes())),
         _ => None,
     };
     ord == Some(want)
 }
 
-fn contains(val: Option<&Value>, lit: &Lit) -> bool {
-    match (val.and_then(Value::as_str), lit) {
-        (Some(haystack), Lit::Str(needle)) => haystack.contains(needle.as_str()),
+fn contains(val: Scalar<'_>, lit: &Lit) -> bool {
+    match (val, lit) {
+        (Scalar::Text(haystack), Lit::Str(needle)) => haystack.contains(needle.as_str()),
         _ => false,
     }
 }
@@ -468,27 +463,36 @@ fn contains(val: Option<&Value>, lit: &Lit) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testkit::{Doc, object, text};
 
-    fn sample() -> Value {
-        serde_json::json!({
-            "id": "m-1",
-            "stream": "orders.eu",
-            "attempt": 2,
-            "size": 1200,
-            "header": {
-                "content-type": "application/json",
-                "x-locale": "héllo",
-                "x-empty": "",
-                "x-note": "it's"
-            },
-            "value": {
-                "refund": {
-                    "amount": 42.5,
-                    "currency": "EUR",
-                    "paid": true
-                }
-            }
-        })
+    fn sample() -> Doc {
+        object(&[
+            ("id", text("m-1")),
+            ("stream", text("orders.eu")),
+            ("attempt", Doc::Int(2)),
+            ("size", Doc::Int(1200)),
+            (
+                "header",
+                object(&[
+                    ("content-type", text("application/json")),
+                    ("x-locale", text("héllo")),
+                    ("x-empty", text("")),
+                    ("x-note", text("it's")),
+                ]),
+            ),
+            (
+                "value",
+                object(&[(
+                    "refund",
+                    object(&[
+                        ("amount", Doc::Float(42.5)),
+                        ("currency", text("EUR")),
+                        ("paid", Doc::Bool(true)),
+                    ]),
+                )]),
+            ),
+            ("big", Doc::Int(9_007_199_254_740_993)),
+        ])
     }
 
     #[test]
@@ -503,14 +507,17 @@ mod tests {
             ("attempt = 2.0", true),
             ("attempt != 2", false),
             ("size = 1200", true),
+            ("size = 1200.0", true),
             ("size < 1200", false),
             ("size <= 1200", true),
             ("size > 1199", true),
             ("size >= 1201", false),
             ("attempt < 3", true),
             ("attempt > 3", false),
+            ("attempt < 2.5", true),
             ("attempt >= 2.0", true),
             ("size >= 1200.5", false),
+            ("big = 9007199254740993", true),
             ("value.refund.amount = 42.5", true),
             ("value.refund.amount <= 42.5", true),
             ("value.refund.amount > 42", true),
@@ -672,27 +679,24 @@ mod tests {
         *seed >> 33
     }
 
-    fn random_doc(seed: &mut u64) -> Value {
-        let mut object = serde_json::Map::new();
+    fn random_doc(seed: &mut u64) -> Doc {
+        let mut entries: Vec<(&str, Doc)> = Vec::new();
         for name in ["b", "c", "d", "e"] {
             if lcg(seed).is_multiple_of(5) {
                 continue;
             }
             let value = match lcg(seed) % 4 {
-                0 => Value::Bool(lcg(seed).is_multiple_of(2)),
-                1 => Value::from((lcg(seed) % 50) as i64),
-                2 => Value::from((lcg(seed) % 1000) as f64 / 8.0),
-                _ => Value::from(format!("s{}", lcg(seed) % 3)),
+                0 => Doc::Bool(lcg(seed).is_multiple_of(2)),
+                1 => Doc::Int((lcg(seed) % 50) as i64),
+                2 => Doc::Float((lcg(seed) % 1000) as f64 / 8.0),
+                _ => text(&format!("s{}", lcg(seed) % 3)),
             };
-            object.insert(name.to_owned(), value);
+            entries.push((name, value));
         }
         if lcg(seed).is_multiple_of(2) {
-            object.insert(
-                "a".to_owned(),
-                serde_json::json!({ "n": (lcg(seed) % 10) as i64 }),
-            );
+            entries.push(("a", object(&[("n", Doc::Int((lcg(seed) % 10) as i64))])));
         }
-        Value::Object(object)
+        object(&entries)
     }
 
     #[test]
@@ -715,26 +719,25 @@ mod tests {
         ];
         for _ in 0..60 {
             let doc = random_doc(&mut seed);
-            for text in filters {
-                let filter = Filter::parse(text).unwrap();
-                let double = Filter::parse(&format!("not (not ({text}))")).unwrap();
-                let with_true = Filter::parse(&format!("({text}) and true")).unwrap();
-                assert_eq!(double.matches(&doc), filter.matches(&doc), "{text}");
-                assert_eq!(with_true.matches(&doc), filter.matches(&doc), "{text}");
+            for filter_text in filters {
+                let filter = Filter::parse(filter_text).unwrap();
+                let double = Filter::parse(&format!("not (not ({filter_text}))")).unwrap();
+                let with_true = Filter::parse(&format!("({filter_text}) and true")).unwrap();
+                assert_eq!(double.matches(&doc), filter.matches(&doc), "{filter_text}");
+                assert_eq!(
+                    with_true.matches(&doc),
+                    filter.matches(&doc),
+                    "{filter_text}"
+                );
             }
         }
     }
 
     #[test]
-    fn a_filter_serializes_as_its_source_text_and_parses_again() {
+    fn a_filter_compares_by_its_source_text_and_clones() {
         let filter = Filter::parse("stream ~ 'eu' and attempt != null").unwrap();
-        let text = serde_json::to_string(&filter).unwrap();
-        assert_eq!(text, "\"stream ~ 'eu' and attempt != null\"");
-        let back: Filter = serde_json::from_str(&text).unwrap();
-        assert_eq!(back, filter);
         assert_eq!(filter.clone(), filter);
         assert_eq!(Filter::parse("attempt = 2"), Filter::parse("attempt = 2"));
         assert_ne!(Filter::parse("attempt = 2"), Filter::parse("attempt = 2.0"));
-        assert!(serde_json::from_str::<Filter>("\"not (\"").is_err());
     }
 }

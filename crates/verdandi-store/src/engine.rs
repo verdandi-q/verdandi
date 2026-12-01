@@ -9,7 +9,8 @@ use ring::rand::{SecureRandom, SystemRandom};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::MissedTickBehavior;
-use verdandi_core::group::{GroupStats, Handed, TakeOutcome, TakeRequest};
+use verdandi_core::filter::{Document, Filter, Scalar};
+use verdandi_core::group::{Body, Config, GroupStats, Handed, Push, TakeOutcome, TakeRequest};
 use verdandi_core::ids::{Address, MessageId, SegmentId};
 use verdandi_core::lease::{Receipt, Settle, SettleError};
 use verdandi_core::{
@@ -199,6 +200,16 @@ enum Command {
         take: Take,
         reply: Reply<Taken>,
     },
+    Config {
+        group: String,
+        filter: Option<String>,
+        push: Option<Push>,
+        reply: Reply<Config>,
+    },
+    ConfigOf {
+        group: String,
+        reply: Reply<Option<Config>>,
+    },
     Settle {
         receipt: Receipt,
         by: SettleBy,
@@ -384,6 +395,27 @@ impl Handle {
         .then_some(())
         .ok_or(Error::BadName)?;
         self.call(|reply| Command::Take { take, reply }).await
+    }
+
+    pub async fn configure(
+        &self,
+        group: String,
+        filter: Option<String>,
+        push: Option<Push>,
+    ) -> Result<Config, Error> {
+        group_name(&group)?;
+        self.call(|reply| Command::Config {
+            group,
+            filter,
+            push,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn config(&self, group: String) -> Result<Option<Config>, Error> {
+        group_name(&group)?;
+        self.call(|reply| Command::ConfigOf { group, reply }).await
     }
 
     pub async fn settle(&self, receipt: Receipt, by: SettleBy) -> Result<(), Error> {
@@ -938,6 +970,53 @@ async fn land(slot: &mut Option<Flight>) -> (Flight, Result<Option<Written>, log
     }
 }
 
+pub struct JsonDoc(pub serde_json::Value);
+
+impl Document for JsonDoc {
+    fn field(&self, path: &[&str]) -> Scalar<'_> {
+        let mut current = &self.0;
+        for name in path {
+            let Some(next) = current.as_object().and_then(|o| o.get(*name)) else {
+                return Scalar::Null;
+            };
+            current = next;
+        }
+        match current {
+            serde_json::Value::Null => Scalar::Null,
+            serde_json::Value::Bool(b) => Scalar::Bool(*b),
+            serde_json::Value::Number(n) => match n.as_i64() {
+                Some(i) => Scalar::Int(i),
+                None => Scalar::Float(n.as_f64().unwrap_or_default()),
+            },
+            serde_json::Value::String(s) => Scalar::Text(s),
+            _ => Scalar::Other,
+        }
+    }
+}
+
+fn message_document(
+    id: MessageId,
+    stream: &str,
+    attempt: u32,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> serde_json::Value {
+    let header: serde_json::Map<String, serde_json::Value> = headers
+        .iter()
+        .map(|(name, value)| (name.to_lowercase(), serde_json::Value::from(value.as_str())))
+        .collect();
+    let mut doc = serde_json::Map::new();
+    doc.insert("id".to_owned(), serde_json::Value::from(id.to_string()));
+    doc.insert("stream".to_owned(), serde_json::Value::from(stream));
+    doc.insert("attempt".to_owned(), serde_json::Value::from(attempt));
+    doc.insert("size".to_owned(), serde_json::Value::from(body.len()));
+    doc.insert("header".to_owned(), serde_json::Value::Object(header));
+    if let Ok(value) = serde_json::from_slice(body) {
+        doc.insert("value".to_owned(), value);
+    }
+    serde_json::Value::Object(doc)
+}
+
 impl<F: Fs + Clone> Engine<F> {
     pub async fn open(
         fs: F,
@@ -1256,6 +1335,32 @@ impl<F: Fs + Clone> Engine<F> {
                     let actions = self.core.release(receipt, &ids);
                     self.act(actions, None);
                 }
+            }
+            Command::Config {
+                group,
+                filter,
+                push,
+                reply,
+            } => {
+                let stored = Config {
+                    filter: filter.clone(),
+                    push: push.clone(),
+                };
+                match self.core.configure(&group, filter, push) {
+                    None => {
+                        reply.send(Err(Error::NoGroup)).ok();
+                    }
+                    Some(record) => {
+                        let ticket = self.ticket(Box::new(move |result, _| {
+                            reply.send(result.map(|()| stored)).ok();
+                        }));
+                        self.act(vec![Action::Write(record)], Some(ticket));
+                        self.release_ticket(ticket, Ok(()));
+                    }
+                }
+            }
+            Command::ConfigOf { group, reply } => {
+                reply.send(Ok(self.core.config(&group).cloned())).ok();
             }
             Command::Settle { receipt, by, reply } => self.settle(receipt, by, reply),
             Command::Release {
@@ -1897,7 +2002,40 @@ impl<F: Fs + Clone> Engine<F> {
             receipt,
             wait: take.wait,
         };
-        let (outcome, actions) = self.core.take(&request, self.clock.now_ms());
+        let now = self.clock.now_ms();
+        let filter = self
+            .core
+            .config(&take.group)
+            .and_then(|c| c.filter.as_deref())
+            .and_then(|text| Filter::parse(text).ok());
+        let index = &self.index;
+        let mut read = |at: Address, attempt: u32| {
+            let Some(location) = index.locate(at) else {
+                return Body::Gone;
+            };
+            match index::read(&location) {
+                Ok(messages) => {
+                    let offset = (at.position - location.start.position) as usize;
+                    match messages.get(offset).filter(|m| m.position == at.position) {
+                        Some(message) => {
+                            let value = message_document(
+                                message.id,
+                                &location.run.stream,
+                                attempt,
+                                &message.headers,
+                                &message.value,
+                            );
+                            Body::Read(Box::new(JsonDoc(value)))
+                        }
+                        None => Body::Gone,
+                    }
+                }
+                Err(_) => Body::Failed,
+            }
+        };
+        let (outcome, actions) = self
+            .core
+            .take_filtered(&request, now, filter.as_ref(), &mut read);
         self.act(actions, None);
         Ok(match outcome {
             TakeOutcome::Leased { until, messages } => Taken::Leased {
@@ -3271,5 +3409,215 @@ mod tests {
             };
             assert_eq!(handle.publish(vec![other], None).await, Err(Error::BadName));
         });
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+    }
+
+    fn boot(
+        rt: &tokio::runtime::Runtime,
+        dir: &Path,
+        clock: &TestClock,
+    ) -> (Handle, tokio::task::JoinHandle<Result<(), Error>>) {
+        let (engine, handle) = rt
+            .block_on(Engine::open(
+                RealFs,
+                dir,
+                Arc::new(clock.clone()),
+                Box::new(OsRandom),
+            ))
+            .expect("open");
+        let task = rt.spawn(engine.run());
+        (handle, task)
+    }
+
+    fn stop(
+        rt: &tokio::runtime::Runtime,
+        handle: Handle,
+        task: tokio::task::JoinHandle<Result<(), Error>>,
+    ) -> Result<(), Error> {
+        drop(handle);
+        rt.block_on(task).expect("engine task")
+    }
+
+    fn take(group: &str, selector: &str, limit: usize) -> Take {
+        Take {
+            group: group.to_owned(),
+            selector: selector.to_owned(),
+            limit,
+            lease_ms: 30_000,
+            wait: false,
+        }
+    }
+
+    fn leased(taken: Result<Taken, Error>) -> (Receipt, Vec<Delivery>) {
+        match taken {
+            Ok(Taken::Leased {
+                receipt, messages, ..
+            }) => (receipt, messages),
+            Ok(Taken::Empty) => (Receipt(0), Vec::new()),
+            Ok(Taken::Waiting { .. }) => panic!("a take with no wait registered a waiter"),
+            Err(e) => panic!("take failed: {e}"),
+        }
+    }
+
+    fn ids(deliveries: &[Delivery]) -> Vec<MessageId> {
+        deliveries.iter().map(|d| d.handed.id).collect()
+    }
+
+    async fn publish(handle: &Handle, value: &[u8]) -> MessageId {
+        let message = NewMessage {
+            stream: "s".to_owned(),
+            headers: Vec::new(),
+            value: value.to_vec(),
+            timing: Timing::default(),
+        };
+        let published = handle.publish(vec![message], None).await.expect("publish");
+        nth_id(published.first, 0).expect("id")
+    }
+
+    async fn values(handle: &Handle, handed: &[Delivery]) -> Vec<Vec<u8>> {
+        let served = handle.read(handed).await.expect("read");
+        served
+            .iter()
+            .flatten()
+            .map(|m| m.value.clone())
+            .collect::<Vec<_>>()
+    }
+
+    #[test]
+    fn a_stored_filter_hands_only_the_matching_messages_and_acks_the_rest() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let rt = runtime();
+        let (handle, task) = boot(&rt, tmp.path(), &TestClock::new(1_000));
+        rt.block_on(async {
+            let one = publish(&handle, br#"{"n":1}"#).await;
+            let two = publish(&handle, br#"{"n":2}"#).await;
+            let three = publish(&handle, br#"{"n":3}"#).await;
+            let (receipt, handed) = leased(handle.take(take("g", "s", 3)).await);
+            assert_eq!(ids(&handed), [one, two, three], "the take makes the group");
+            handle
+                .release(receipt, ids(&handed))
+                .await
+                .expect("release");
+            let stored = handle
+                .configure("g".to_owned(), Some("value.n > 1".to_owned()), None)
+                .await
+                .expect("configure");
+            assert_eq!(
+                stored.filter,
+                Some("value.n > 1".to_owned()),
+                "the reply echoes the filter"
+            );
+            let (receipt, handed) = leased(handle.take(take("g", "s", 3)).await);
+            assert_eq!(handed.len(), 2, "only the two matching are handed");
+            assert_eq!(
+                values(&handle, &handed).await,
+                [br#"{"n":2}"#.to_vec(), br#"{"n":3}"#.to_vec()]
+            );
+            handle.settle(receipt, SettleBy::All).await.expect("settle");
+            let (_, handed) = leased(handle.take(take("g", "s", 3)).await);
+            assert!(handed.is_empty(), "the non-matching message was acked");
+        });
+        stop(&rt, handle, task).expect("clean stop");
+    }
+
+    #[test]
+    fn a_config_for_a_missing_group_is_refused_and_creates_nothing() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let rt = runtime();
+        let (handle, task) = boot(&rt, tmp.path(), &TestClock::new(1_000));
+        rt.block_on(async {
+            let refused = handle
+                .configure("g".to_owned(), Some("value.n > 1".to_owned()), None)
+                .await;
+            assert_eq!(refused, Err(Error::NoGroup));
+            assert_eq!(handle.group_stats("g".to_owned()).await, Ok(None));
+            assert_eq!(handle.config("g".to_owned()).await, Ok(None));
+        });
+        stop(&rt, handle, task).expect("clean stop");
+    }
+
+    #[test]
+    fn config_reads_back_what_was_stored() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let rt = runtime();
+        let (handle, task) = boot(&rt, tmp.path(), &TestClock::new(1_000));
+        rt.block_on(async {
+            publish(&handle, b"x").await;
+            let (receipt, handed) = leased(handle.take(take("g", "s", 1)).await);
+            handle
+                .release(receipt, ids(&handed))
+                .await
+                .expect("release");
+            assert_eq!(handle.config("g".to_owned()).await, Ok(None));
+            let stored = handle
+                .configure(
+                    "g".to_owned(),
+                    Some("stream = 's'".to_owned()),
+                    Some(Push {
+                        url: "https://hooks.example/x".to_owned(),
+                        token: Some("t".to_owned()),
+                    }),
+                )
+                .await
+                .expect("configure");
+            assert_eq!(handle.config("g".to_owned()).await, Ok(Some(stored)));
+        });
+        stop(&rt, handle, task).expect("clean stop");
+    }
+
+    #[test]
+    fn a_stored_config_survives_a_close_and_reopen() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let clock = TestClock::new(1_000);
+        let rt = runtime();
+        let (handle, task) = boot(&rt, tmp.path(), &clock);
+        rt.block_on(async {
+            publish(&handle, br#"{"n":1}"#).await;
+            publish(&handle, br#"{"n":2}"#).await;
+            publish(&handle, br#"{"n":3}"#).await;
+            let (receipt, handed) = leased(handle.take(take("g", "s", 3)).await);
+            handle
+                .release(receipt, ids(&handed))
+                .await
+                .expect("release");
+            handle
+                .configure("g".to_owned(), Some("value.n > 1".to_owned()), None)
+                .await
+                .expect("configure");
+        });
+        stop(&rt, handle, task).expect("clean stop");
+        let (handle, task) = boot(&rt, tmp.path(), &clock);
+        rt.block_on(async {
+            let stored = handle.config("g".to_owned()).await.expect("config");
+            assert_eq!(
+                stored.and_then(|c| c.filter),
+                Some("value.n > 1".to_owned()),
+                "the config survives"
+            );
+            let (receipt, handed) = leased(handle.take(take("g", "s", 3)).await);
+            assert_eq!(handed.len(), 2, "the stored filter still applies");
+            assert_eq!(
+                values(&handle, &handed).await,
+                [br#"{"n":2}"#.to_vec(), br#"{"n":3}"#.to_vec()]
+            );
+            handle.settle(receipt, SettleBy::All).await.expect("settle");
+            let (_, handed) = leased(handle.take(take("g", "s", 3)).await);
+            assert!(handed.is_empty(), "the non-matching message was acked");
+        });
+        stop(&rt, handle, task).expect("clean stop");
     }
 }

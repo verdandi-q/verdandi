@@ -465,6 +465,7 @@ async fn openapi_is_version_3_and_lists_exactly_the_m1_paths_and_methods() {
         ("DELETE", "/r/{receipt}"),
         ("GET", "/g/{group}"),
         ("PUT", "/g/{group}"),
+        ("PATCH", "/g/{group}"),
         ("DELETE", "/g/{group}"),
     ];
     let expected: BTreeSet<(String, String)> = m1

@@ -9,7 +9,8 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
 use utoipa::ToSchema;
-use verdandi_core::group::GroupStats;
+use verdandi_core::filter::Filter;
+use verdandi_core::group::{Config, GroupStats, Push};
 use verdandi_core::ids::MessageId;
 use verdandi_core::names;
 
@@ -19,6 +20,59 @@ use crate::{Node, ready};
 use verdandi_store::engine::DRAIN_S;
 
 const PUT_BODY: &str = r#"send {"from": time, "-7d", "now" or a message id} to replay, or {"redrive": "dead"} to deliver dead letters again"#;
+
+const PATCH_BODY: &str = r#"change the stored filter or push target: {"where": "value.total > 100"}, {"push": "https://example.com/hook", "token": "s3cret"}, or {"where": null} to clear. An absent key keeps the stored value"#;
+
+const FILTER_GRAMMAR: &str = r#"the filter grammar: comparisons such as value.total > 100, joined by and, or, not and parentheses; ~ means contains"#;
+
+const PUSH_NEXT: &str = r#"give push as an absolute http or https address with a host, for example https://example.com/hook"#;
+
+const TOKEN_NEXT: &str =
+    r#"give push and token together: {"push": "https://example.com/hook", "token": "s3cret"}"#;
+
+#[derive(Deserialize, ToSchema)]
+#[schema(as = GroupPatch)]
+#[serde(deny_unknown_fields)]
+struct PatchBody {
+    #[serde(default, deserialize_with = "deserialize_some", rename = "where")]
+    filter: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    push: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    token: Option<Option<String>>,
+}
+
+fn deserialize_some<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+fn no_group(group: &str) -> Fail {
+    Fail::new(
+        StatusCode::NOT_FOUND,
+        format!("no group {group} exists"),
+        format!("take as the group to create it: GET /s/{{stream}}?group={group}"),
+    )
+}
+
+fn config_json(config: &Config) -> serde_json::Value {
+    json!({
+        "where": config.filter,
+        "push": config.push.as_ref().map(|push| push.url.clone()),
+        "token": config.push.as_ref().is_some_and(|push| push.token.is_some()),
+    })
+}
+
+fn push_host(url: &str) -> Option<()> {
+    let (scheme, rest) = url.split_once("://")?;
+    matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https").then_some(())?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    (!host.is_empty()).then_some(())
+}
 
 #[derive(Deserialize, ToSchema)]
 #[schema(as = GroupRequest)]
@@ -52,7 +106,7 @@ fn name(path: Result<Path<String>, PathRejection>) -> Result<String, Fail> {
     summary = "Show the count of work of a group",
     params(("group" = String, Path, description = "The group name")),
     responses(
-        (status = 200, description = "The counts", body = Object, example = json!({"pending": 0, "in_flight": 0, "dead": 0, "oldest_age_s": 0.0, "drain_rate": 0.0, "desired_consumers": 0, "provisional": false})),
+        (status = 200, description = "The counts", body = Object, example = json!({"pending": 0, "in_flight": 0, "dead": 0, "oldest_age_s": 0.0, "drain_rate": 0.0, "desired_consumers": 0, "provisional": false, "where": null, "push": null, "token": false})),
         (status = 400, description = "The request is not valid", body = ErrorBody),
         (status = 403, description = "The Host is not an IP address or localhost", body = ErrorBody),
         (status = 404, description = "The group does not exist", body = ErrorBody),
@@ -65,13 +119,14 @@ pub async fn stats(
 ) -> Result<Response, Fail> {
     let handle = ready(&node)?;
     let group = name(path)?;
-    let stats = handle.group_stats(group.clone()).await?.ok_or_else(|| {
-        Fail::new(
-            StatusCode::NOT_FOUND,
-            format!("no group {group} exists"),
-            format!("take as the group to create it: GET /s/{{stream}}?group={group}"),
-        )
-    })?;
+    let stats = handle
+        .group_stats(group.clone())
+        .await?
+        .ok_or_else(|| no_group(&group))?;
+    let config = handle.config(group.clone()).await?.unwrap_or(Config {
+        filter: None,
+        push: None,
+    });
     let oldest_age_s = stats
         .oldest_ms
         .map_or(0.0, |ms| handle.now_ms().saturating_sub(ms) as f64 / 1000.0);
@@ -83,6 +138,9 @@ pub async fn stats(
         "drain_rate": drain_rate(&stats),
         "desired_consumers": desired_consumers(&stats),
         "provisional": stats.provisional,
+        "where": config.filter,
+        "push": config.push.as_ref().map(|push| push.url.clone()),
+        "token": config.push.as_ref().is_some_and(|push| push.token.is_some()),
     }))
     .into_response())
 }
@@ -134,6 +192,74 @@ pub async fn put(
         _ => return Err(Fail::bad("send exactly one of from and redrive", PUT_BODY)),
     }
     Ok(Json(json!({})).into_response())
+}
+
+#[utoipa::path(
+    patch,
+    path = "/g/{group}",
+    summary = "Store a filter or a push target for the group",
+    params(("group" = String, Path, description = "The group name")),
+    request_body = PatchBody,
+    responses(
+        (status = 200, description = "The stored config", body = Object, example = json!({"where": "value.total > 100", "push": "https://example.com/hook", "token": true})),
+        (status = 400, description = "The request is not valid", body = ErrorBody),
+        (status = 403, description = "A cross-origin or non-local request", body = ErrorBody),
+        (status = 404, description = "The group does not exist", body = ErrorBody),
+        (status = 503, description = "The node is starting or stopping", body = ErrorBody),
+    )
+)]
+pub async fn patch(
+    State(node): State<Node>,
+    path: Result<Path<String>, PathRejection>,
+    body: Body,
+) -> Result<Response, Fail> {
+    let handle = ready(&node)?;
+    let group = name(path)?;
+    let body = read(body).await?;
+    let request: PatchBody =
+        serde_json::from_slice(&body).map_err(|e| Fail::bad(e.to_string(), PATCH_BODY))?;
+    handle
+        .group_stats(group.clone())
+        .await?
+        .ok_or_else(|| no_group(&group))?;
+    let stored = handle.config(group.clone()).await?.unwrap_or(Config {
+        filter: None,
+        push: None,
+    });
+    if let Some(Some(text)) = &request.filter {
+        Filter::parse(text).map_err(|e| Fail::bad(e.message(), FILTER_GRAMMAR))?;
+    }
+    if let Some(Some(url)) = &request.push {
+        push_host(url).ok_or_else(|| {
+            Fail::bad(
+                "push is not an absolute http or https address with a host",
+                PUSH_NEXT,
+            )
+        })?;
+    }
+    let filter = match &request.filter {
+        Some(Some(text)) => Some(text.clone()),
+        Some(None) => None,
+        None => stored.filter.clone(),
+    };
+    let mut push = match &request.push {
+        Some(Some(url)) => Some(Push {
+            url: url.clone(),
+            token: None,
+        }),
+        Some(None) => None,
+        None => stored.push.clone(),
+    };
+    if let Some(token) = &request.token {
+        match (token, push.as_mut()) {
+            (Some(token), Some(target)) => target.token = Some(token.clone()),
+            (None, Some(target)) => target.token = None,
+            (Some(_), None) => return Err(Fail::bad("token needs a push target", TOKEN_NEXT)),
+            (None, None) => {}
+        }
+    }
+    let stored = handle.configure(group, filter, push).await?;
+    Ok(Json(config_json(&stored)).into_response())
 }
 
 #[utoipa::path(

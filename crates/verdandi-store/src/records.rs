@@ -795,7 +795,7 @@ mod tests {
                 up_to: id(8, 0),
             },
             Record::Redrive {
-                group: g,
+                group: g.clone(),
                 generation: generation(),
                 stream: "orders.dead.billing".to_owned(),
                 up_to: id(9, 1),

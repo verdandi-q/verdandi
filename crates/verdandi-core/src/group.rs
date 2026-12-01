@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
 
-use crate::filter::Filter;
+use crate::filter::{Document, Filter};
 use crate::ids::{Address, MessageId, SegmentId};
 use crate::lease::{Lease, Receipt};
 use crate::{
@@ -157,6 +157,13 @@ enum Found {
 
 type Candidate = (Address, MessageId, String, Found);
 
+pub enum Body<'a> {
+    Read(Box<dyn Document + 'a>),
+    Gone,
+    Failed,
+}
+pub type ReadBody<'a> = &'a mut dyn FnMut(Address, u32) -> Body<'a>;
+
 const FIRST_ADDRESS: Address = Address {
     segment: SegmentId {
         incarnation: 0,
@@ -167,7 +174,7 @@ const FIRST_ADDRESS: Address = Address {
 
 impl Core {
     pub fn take(&mut self, req: &TakeRequest<'_>, now: u64) -> (TakeOutcome, Vec<Action>) {
-        self.take_filtered(req, now, None, &mut |_| None)
+        self.take_filtered(req, now, None, &mut |_, _| Body::Gone)
     }
 
     pub fn take_filtered(
@@ -175,7 +182,7 @@ impl Core {
         req: &TakeRequest<'_>,
         now: u64,
         filter: Option<&Filter>,
-        read: &mut dyn FnMut(Address) -> Option<(Vec<(String, String)>, Vec<u8>)>,
+        read: ReadBody<'_>,
     ) -> (TakeOutcome, Vec<Action>) {
         let generation = self.ensure_group(req.group, now);
         let (found, left) = self.scan(req, now, filter, read);
@@ -273,7 +280,7 @@ impl Core {
         req: &TakeRequest<'_>,
         now: u64,
         filter: Option<&Filter>,
-        read: &mut dyn FnMut(Address) -> Option<(Vec<(String, String)>, Vec<u8>)>,
+        read: ReadBody<'_>,
     ) -> (Vec<Candidate>, Vec<String>) {
         let mut found = Vec::new();
         let mut left = Vec::new();
@@ -349,11 +356,10 @@ impl Core {
                             .map_or(0, |d| d.count)
                             .max(failure.map_or(0, |f| f.count))
                             + 1;
-                        let matched = match read(at) {
-                            Some((headers, body)) => f.matches(&Self::message_document(
-                                id, stream, attempt, headers, &body,
-                            )),
-                            None => false,
+                        let matched = match read(at, attempt) {
+                            Body::Failed => true,
+                            Body::Read(document) => f.matches(document.as_ref()),
+                            Body::Gone => false,
                         };
                         if !matched {
                             skips += 1;
@@ -383,29 +389,6 @@ impl Core {
             }
         }
         (found, left)
-    }
-
-    fn message_document(
-        id: MessageId,
-        stream: &str,
-        attempt: u32,
-        headers: Vec<(String, String)>,
-        body: &[u8],
-    ) -> serde_json::Value {
-        let mut header = serde_json::Map::new();
-        for (name, value) in headers {
-            header.insert(name.to_lowercase(), serde_json::Value::String(value));
-        }
-        let mut doc = serde_json::Map::new();
-        doc.insert("id".to_owned(), serde_json::Value::from(id.to_string()));
-        doc.insert("stream".to_owned(), serde_json::Value::from(stream));
-        doc.insert("attempt".to_owned(), serde_json::Value::from(attempt));
-        doc.insert("size".to_owned(), serde_json::Value::from(body.len()));
-        doc.insert("header".to_owned(), serde_json::Value::Object(header));
-        if let Ok(value) = serde_json::from_slice(body) {
-            doc.insert("value".to_owned(), value);
-        }
-        serde_json::Value::Object(doc)
     }
 
     fn ensure_group(&mut self, group: &str, now: u64) -> Generation {
@@ -457,6 +440,10 @@ impl Core {
             filter,
             push,
         })
+    }
+
+    pub fn config(&self, group: &str) -> Option<&Config> {
+        self.state.groups.get(group)?.config.as_ref()
     }
 
     pub(crate) fn apply_config(
@@ -1018,21 +1005,16 @@ mod tests {
 
     fn take_filtered(
         core: &mut Core,
-        group: &str,
-        selector: &str,
-        limit: usize,
-        receipt: u128,
+        req: &TakeRequest<'_>,
         now: u64,
         filter: &Filter,
-        store: &BTreeMap<Address, (Vec<(String, String)>, Vec<u8>)>,
+        store: &BTreeMap<Address, Doc>,
     ) -> (TakeOutcome, Vec<Action>) {
-        let mut read = |at: Address| store.get(&at).cloned();
-        core.take_filtered(
-            &request(group, selector, limit, receipt),
-            now,
-            Some(filter),
-            &mut read,
-        )
+        let mut read = |at: Address, _: u32| match store.get(&at) {
+            Some(doc) => Body::Read(Box::new(doc.clone())),
+            None => Body::Gone,
+        };
+        core.take_filtered(req, now, Some(filter), &mut read)
     }
 
     fn config_record(counter: u32, incarnation: u64, filter: &str, url: Option<&str>) -> Record {
@@ -2054,6 +2036,36 @@ mod tests {
     }
 
     #[test]
+    fn config_reads_back_the_stored_config() {
+        let mut core = Core::new(INC);
+        publish(&mut core, "s", addr(1, 0), 1, 1);
+        take(&mut core, "g", "s", 1, 1, 2);
+        assert_eq!(core.config("g"), None);
+        let record = core
+            .configure(
+                "g",
+                Some("stream = 's'".to_owned()),
+                Some(Push {
+                    url: "https://x".to_owned(),
+                    token: None,
+                }),
+            )
+            .unwrap();
+        core.apply(record, 3);
+        assert_eq!(
+            core.config("g"),
+            Some(&Config {
+                filter: Some("stream = 's'".to_owned()),
+                push: Some(Push {
+                    url: "https://x".to_owned(),
+                    token: None,
+                }),
+            })
+        );
+        assert_eq!(core.config("missing"), None);
+    }
+
+    #[test]
     fn a_filtered_take_acks_a_non_matching_message_and_hands_the_matching_one() {
         let mut core = Core::new(INC);
         publish(&mut core, "s", addr(1, 0), 1, 1);
@@ -2061,14 +2073,15 @@ mod tests {
         let mut store = BTreeMap::new();
         store.insert(
             addr(1, 0),
-            (
-                vec![("content-type".to_owned(), "text/plain".to_owned())],
-                b"not json".to_vec(),
-            ),
+            object(&[("header", object(&[("content-type", text("text/plain"))]))]),
         );
-        store.insert(addr(1, 1), (Vec::new(), br#"{"amount":42}"#.to_vec()));
+        store.insert(
+            addr(1, 1),
+            object(&[("value", object(&[("amount", Doc::Int(42))]))]),
+        );
         let filter = Filter::parse("value.amount = 42").unwrap();
-        let (outcome, actions) = take_filtered(&mut core, "g", "s", 10, 1, 3, &filter, &store);
+        let (outcome, actions) =
+            take_filtered(&mut core, &request("g", "s", 10, 1), 3, &filter, &store);
         let TakeOutcome::Leased { messages, .. } = outcome else {
             panic!("expected the matching message, got {outcome:?}");
         };
@@ -2108,14 +2121,16 @@ mod tests {
         let mut store = BTreeMap::new();
         store.insert(
             addr(1, 0),
-            (
-                vec![("content-type".to_owned(), "text/plain".to_owned())],
-                b"not json".to_vec(),
-            ),
+            object(&[("header", object(&[("content-type", text("text/plain"))]))]),
         );
         let value_filter = Filter::parse("value.amount = 42").unwrap();
-        let (outcome, actions) =
-            take_filtered(&mut core, "g", "s", 10, 1, 2, &value_filter, &store);
+        let (outcome, actions) = take_filtered(
+            &mut core,
+            &request("g", "s", 10, 1),
+            2,
+            &value_filter,
+            &store,
+        );
         assert_eq!(outcome, TakeOutcome::NoWork { register: None });
         assert_eq!(
             without_reads(actions),
@@ -2127,7 +2142,13 @@ mod tests {
             })]
         );
         let header_filter = Filter::parse("header.content-type = 'text/plain'").unwrap();
-        let (outcome, _) = take_filtered(&mut core, "g", "s", 10, 2, 2, &header_filter, &store);
+        let (outcome, _) = take_filtered(
+            &mut core,
+            &request("g", "s", 10, 2),
+            2,
+            &header_filter,
+            &store,
+        );
         let TakeOutcome::Leased { messages, .. } = outcome else {
             panic!("expected the header filter to match a non-JSON body, got {outcome:?}");
         };
@@ -2142,19 +2163,44 @@ mod tests {
         for n in 0..6 {
             store.insert(
                 addr(1, n),
-                (Vec::new(), format!(r#"{{"amount":{n}}}"#).into_bytes()),
+                object(&[("value", object(&[("amount", Doc::Int(i64::from(n)))]))]),
             );
         }
         let filter = Filter::parse("value.amount = 99").unwrap();
-        let (outcome, actions) = take_filtered(&mut core, "g", "s", 1, 1, 3, &filter, &store);
+        let (outcome, actions) =
+            take_filtered(&mut core, &request("g", "s", 1, 1), 3, &filter, &store);
         assert_eq!(outcome, TakeOutcome::NoWork { register: None });
         assert_eq!(
             acks_of(&actions),
             [addr(1, 0), addr(1, 1), addr(1, 2), addr(1, 3)]
         );
         sync(&mut core, actions, 4);
-        let (outcome, actions) = take_filtered(&mut core, "g", "s", 1, 2, 5, &filter, &store);
+        let (outcome, actions) =
+            take_filtered(&mut core, &request("g", "s", 1, 2), 5, &filter, &store);
         assert_eq!(outcome, TakeOutcome::NoWork { register: None });
         assert_eq!(acks_of(&actions), [addr(1, 4), addr(1, 5)]);
+    }
+
+    #[test]
+    fn a_failed_body_hands_the_message_out_and_a_gone_body_still_acks() {
+        let mut core = Core::new(INC);
+        publish(&mut core, "s", addr(1, 0), 1, 2);
+        let filter = Filter::parse("value.amount = 42").unwrap();
+        let mut failed = |_, _| Body::Failed;
+        let (outcome, actions) =
+            core.take_filtered(&request("g", "s", 10, 1), 2, Some(&filter), &mut failed);
+        let TakeOutcome::Leased { messages, .. } = outcome else {
+            panic!("a failed read hands the message out, got {outcome:?}");
+        };
+        assert_eq!(ids(&messages), [id(1, 0), id(1, 1)]);
+        assert_eq!(acks_of(&actions), []);
+        let handed = ids(&messages);
+        let released = core.release(Receipt(1), &handed);
+        sync(&mut core, released, 3);
+        let mut gone = |_, _| Body::Gone;
+        let (outcome, actions) =
+            core.take_filtered(&request("g", "s", 10, 2), 4, Some(&filter), &mut gone);
+        assert_eq!(outcome, TakeOutcome::NoWork { register: None });
+        assert_eq!(acks_of(&actions), [addr(1, 0), addr(1, 1)]);
     }
 }

@@ -22,6 +22,7 @@ use crate::{Cluster, Node, groups, publish, ready, root, settle, streams, take};
     settle::ack_all,
     groups::stats,
     groups::put,
+    groups::patch,
     groups::forget,
 ))]
 struct Api;

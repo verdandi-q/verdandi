@@ -432,12 +432,58 @@ impl Core {
 
 #[cfg(test)]
 pub(crate) mod testkit {
+    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    use crate::filter::{Document, Scalar};
     use crate::group::{Handed, TakeOutcome, TakeRequest};
     use crate::ids::{Address, MessageId, SegmentId};
     use crate::lease::Receipt;
     use crate::{Action, Core, Record, Timing, WaiterId};
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub(crate) enum Doc {
+        Bool(bool),
+        Int(i64),
+        Float(f64),
+        Text(String),
+        Object(BTreeMap<String, Doc>),
+    }
+
+    impl Document for Doc {
+        fn field(&self, path: &[&str]) -> Scalar<'_> {
+            let mut current = self;
+            for name in path {
+                let Doc::Object(map) = current else {
+                    return Scalar::Null;
+                };
+                let Some(next) = map.get(*name) else {
+                    return Scalar::Null;
+                };
+                current = next;
+            }
+            match current {
+                Doc::Bool(b) => Scalar::Bool(*b),
+                Doc::Int(i) => Scalar::Int(*i),
+                Doc::Float(f) => Scalar::Float(*f),
+                Doc::Text(t) => Scalar::Text(t),
+                Doc::Object(_) => Scalar::Other,
+            }
+        }
+    }
+
+    pub(crate) fn text(value: &str) -> Doc {
+        Doc::Text(value.to_owned())
+    }
+
+    pub(crate) fn object(entries: &[(&str, Doc)]) -> Doc {
+        Doc::Object(
+            entries
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), value.clone()))
+                .collect(),
+        )
+    }
 
     pub const INC: u64 = 7;
     pub const LEASE: u64 = 30_000;
