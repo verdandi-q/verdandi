@@ -40,6 +40,7 @@ pub(crate) struct Route {
     cluster: Arc<Cluster>,
     peers: Peers,
     pub(crate) hop: bool,
+    authorization: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -129,10 +130,15 @@ impl Route {
                 true
             }
         };
+        let authorization = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         Ok(Some(Route {
             cluster,
             peers,
             hop,
+            authorization,
         }))
     }
 
@@ -168,15 +174,15 @@ impl Route {
         let mut addr: SocketAddr = self.peers.addrs.get(&id)?.parse().ok()?;
         addr.set_port(HTTP_PORT);
         let path_id = fingerprint(method.as_str(), path);
-        let sent = client()
+        let mut request = client()
             .request(method, format!("http://{addr}{path}"))
             .header(HOP, self.token(id, path_id)?)
             .header(HOP_PATH, format!("{path_id:016x}"))
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(body)
-            .send()
-            .await
-            .ok()?;
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(authorization) = self.authorization.as_deref() {
+            request = request.header(header::AUTHORIZATION, authorization);
+        }
+        let sent = request.body(body).send().await.ok()?;
         let status = sent.status();
         Some((status, sent.bytes().await.ok()?))
     }
@@ -242,6 +248,101 @@ impl Route {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const KEY: &[u8; 32] = b"0123456789abcdef0123456789abcdef";
+    const ME: u64 = 7;
+
+    fn cluster() -> Arc<Cluster> {
+        Arc::new(
+            Cluster::new(
+                KEY.to_vec(),
+                Box::new(|_| Vec::new()),
+                Box::new(String::new),
+            )
+            .with_peers(Box::new(|| Peers {
+                me: ME,
+                addrs: BTreeMap::new(),
+                leaders: BTreeSet::new(),
+            })),
+        )
+    }
+
+    fn sealed_hop(target: u64, path: u64, sent_ms: u64) -> Vec<u8> {
+        let hello = Hello {
+            node: ME,
+            addr: format!("{HOP_PREFIX}{target}:{path:016x}"),
+            incarnation: 0,
+            sent_ms,
+            cluster: None,
+        };
+        seal(KEY, &hello).unwrap()
+    }
+
+    fn hop_headers(hop: &[u8], path: u64) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(HOP, STANDARD.encode(hop).parse().unwrap());
+        headers.insert(HOP_PATH, format!("{path:016x}").parse().unwrap());
+        headers
+    }
+
+    fn refused(result: Result<Option<Route>, Fail>) -> StatusCode {
+        result.err().unwrap().into_response().status()
+    }
+
+    #[test]
+    fn a_well_sealed_hop_is_accepted() {
+        let path = fingerprint("GET", "/s/orders");
+        let headers = hop_headers(&sealed_hop(ME, path, now_ms()), path);
+        let route = Route::of(Some(Extension(cluster())), &headers)
+            .unwrap()
+            .unwrap();
+        assert!(route.hop);
+    }
+
+    #[test]
+    fn a_hop_sealed_for_another_node_is_refused() {
+        let path = fingerprint("GET", "/s/orders");
+        let headers = hop_headers(&sealed_hop(ME + 1, path, now_ms()), path);
+        assert_eq!(
+            refused(Route::of(Some(Extension(cluster())), &headers)),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn a_hop_whose_path_header_does_not_match_is_refused() {
+        let path = fingerprint("GET", "/s/orders");
+        let headers = hop_headers(
+            &sealed_hop(ME, path, now_ms()),
+            fingerprint("GET", "/s/other"),
+        );
+        assert_eq!(
+            refused(Route::of(Some(Extension(cluster())), &headers)),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn a_hop_six_seconds_old_is_refused_inside_the_hello_window() {
+        let path = fingerprint("GET", "/s/orders");
+        let sealed = sealed_hop(ME, path, now_ms() - 6_000);
+        assert!(cluster().accept(&sealed).is_ok());
+        let headers = hop_headers(&sealed, path);
+        assert_eq!(
+            refused(Route::of(Some(Extension(cluster())), &headers)),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn the_authorization_header_is_captured() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer x".parse().unwrap());
+        let route = Route::of(Some(Extension(cluster())), &headers)
+            .unwrap()
+            .unwrap();
+        assert_eq!(route.authorization.as_deref(), Some("Bearer x"));
+    }
 
     #[test]
     fn a_hop_token_names_one_target_and_one_request() {

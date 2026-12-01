@@ -4,7 +4,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use reqwest::StatusCode;
+use reqwest::header::{AUTHORIZATION, HeaderMap};
+use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir_in};
 use tokio::net::TcpListener;
@@ -12,6 +13,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use verdandi::runner::{Runner, own_id};
 use verdandi_core::Timing;
+use verdandi_core::auth::admin_token;
 use verdandi_http::Node;
 use verdandi_store::engine::{Engine, Error, Handle, NewMessage, OsRandom, WallClock};
 use verdandi_store::fs::RealFs;
@@ -22,8 +24,20 @@ const BOUND: Duration = Duration::from_secs(120);
 struct Member {
     runner: Runner,
     http: SocketAddr,
+    client: Client,
     handle: Handle,
     engine: JoinHandle<Result<(), Error>>,
+}
+
+fn auth_client() -> Client {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        AUTHORIZATION,
+        format!("Bearer {}", admin_token(KEY))
+            .parse()
+            .expect("a header value"),
+    );
+    Client::builder().default_headers(headers).build().unwrap()
 }
 
 impl Member {
@@ -66,6 +80,7 @@ impl Member {
         Member {
             runner,
             http,
+            client: auth_client(),
             handle,
             engine,
         }
@@ -197,7 +212,7 @@ impl Cluster {
         let url = format!("http://{}/s/s?group=g&limit=1&lease=600", self.at(on).http);
         let body = timeout(BOUND, async {
             loop {
-                let reply = reqwest::get(&url).await.unwrap();
+                let reply = self.at(on).client.get(&url).send().await.unwrap();
                 if reply.status() == StatusCode::OK {
                     return reply.bytes().await.unwrap();
                 }
@@ -214,7 +229,8 @@ impl Cluster {
     }
 
     async fn settle(&self, on: usize, receipt: &str, id: &str) -> StatusCode {
-        reqwest::Client::new()
+        self.at(on)
+            .client
             .post(format!("http://{}/r/{receipt}", self.at(on).http))
             .header("content-type", "application/json")
             .body(json!({ "ack": [id] }).to_string())

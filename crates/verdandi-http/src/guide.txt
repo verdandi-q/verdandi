@@ -100,8 +100,10 @@ The administrator token comes from verdandi keygen and does everything.
 A token belongs to a user. A user has roles, and a role is a list of grants.
 A grant is a permission and a stream pattern, such as Publish and orders*.
 The permissions are Publish, Read, Consume, Manage, Destroy, Users, Tokens, Nodes.
-A write that the token does not allow gets 403. A read or a take that it does
-not allow gets 404, the same as a stream or a group that does not exist.
+A write that the token does not allow gets 403. A take that it does not
+allow gets the same 404 as a group that does not exist. A read that it
+does not allow gets 404. A stream that does not exist reads as an empty
+page.
 GET /whoami shows the caller, its roles and its effective grants.
 GET /s/_auth shows the users, roles and tokens of the cluster. Needs Users.
 GET /tokens lists the tokens, POST /tokens mints one, DELETE /tokens/{id} revokes.
@@ -111,8 +113,12 @@ The reply gives the full token string once: {"id":"...","token":"vdq_pat_..."}.
 PUT /u/{user} and PATCH /u/{user} store a user wholesale: {"roles":["writer"]}.
 DELETE /u/{user} removes the user. The same four verbs manage /roles/{role}:
   PUT /roles/{role} {"grants":[{"permission":"Read","pattern":"orders*"}]}
-Every call on /u and /roles needs the Users permission, for /roles too.
-The /n/ routes and GET /s/_vd.status still take the cluster key as the bearer.
+Reading a user or a role needs the Users permission; adding, changing or removing one needs the administrator token.
+GET /metrics needs the Nodes permission.
+The /n/ routes and GET /s/_vd.status need the Nodes permission too.
+Send the administrator token as the bearer on the Nodes routes.
+GET / with Accept: text/plain gives this guide and stays open.
+GET / as JSON needs the Nodes permission when tokens are on.
 
 STATUS
   curl http://{host}/

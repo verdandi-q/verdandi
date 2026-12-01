@@ -66,6 +66,14 @@ pub enum Command {
         epoch: u64,
         id: String,
     },
+    DeleteUser {
+        epoch: u64,
+        user: String,
+    },
+    DeleteRole {
+        epoch: u64,
+        role: String,
+    },
 }
 
 fn put(out: &mut Vec<u8>, words: impl IntoIterator<Item = u64>) {
@@ -153,6 +161,8 @@ impl Command {
             Command::PutRole { epoch, role } => return payload(7, &(epoch, role)),
             Command::Mint { epoch, token } => return payload(8, &(epoch, token)),
             Command::Revoke { epoch, id } => return payload(9, &(epoch, id)),
+            Command::DeleteUser { epoch, user } => return payload(10, &(epoch, user)),
+            Command::DeleteRole { epoch, role } => return payload(11, &(epoch, role)),
         }
         out
     }
@@ -254,6 +264,16 @@ impl Command {
                 *rest = tail;
                 Command::Revoke { epoch, id }
             }
+            10 => {
+                let ((epoch, user), tail) = postcard::take_from_bytes(rest).ok()?;
+                *rest = tail;
+                Command::DeleteUser { epoch, user }
+            }
+            11 => {
+                let ((epoch, role), tail) = postcard::take_from_bytes(rest).ok()?;
+                *rest = tail;
+                Command::DeleteRole { epoch, role }
+            }
             _ => return None,
         };
         rest.is_empty().then_some(command)
@@ -299,7 +319,7 @@ impl Default for Meta {
 }
 
 impl Meta {
-    fn apply(&mut self, command: Command) {
+    pub fn apply(&mut self, command: Command) {
         match command {
             Command::Groups(g) if g.epoch == self.groups.epoch + 1 => self.groups = g,
             Command::Floor { from, to }
@@ -360,7 +380,11 @@ impl Meta {
                 segment.leader_epoch = epoch;
                 segment.leader = disk;
             }
-            Command::Auth(state) if state.epoch == self.auth.epoch + 1 => self.auth = state,
+            Command::Auth(state)
+                if state.epoch == self.auth.epoch + 1 && !state.tokens.contains_key("admin") =>
+            {
+                self.auth = state;
+            }
             Command::PutUser { epoch, user } if epoch == self.auth.epoch + 1 => {
                 self.auth.epoch = epoch;
                 self.auth.users.insert(user.name.clone(), user);
@@ -381,13 +405,27 @@ impl Meta {
                 self.auth.epoch = epoch;
                 self.auth.tokens.remove(&id);
             }
+            Command::DeleteUser { epoch, user }
+                if epoch == self.auth.epoch + 1 && self.auth.users.contains_key(&user) =>
+            {
+                self.auth.epoch = epoch;
+                self.auth.users.remove(&user);
+                self.auth.tokens.retain(|_, token| token.user != user);
+            }
+            Command::DeleteRole { epoch, role }
+                if epoch == self.auth.epoch + 1 && self.auth.roles.contains_key(&role) =>
+            {
+                self.auth.epoch = epoch;
+                self.auth.roles.remove(&role);
+            }
             _ => return,
         }
         self.version += 1;
     }
 
     fn mintable(&self, token: &TokenRecord) -> bool {
-        !self.auth.tokens.contains_key(&token.id)
+        token.id != "admin"
+            && !self.auth.tokens.contains_key(&token.id)
             && self.auth.users.get(&token.user).is_some_and(|user| {
                 let union: Vec<Grant> = user
                     .roles
@@ -722,6 +760,14 @@ impl Control {
 
     pub fn meta(&self) -> &Meta {
         &self.meta
+    }
+
+    pub fn last_index(&self) -> u64 {
+        self.node.raft.raft_log.last_index()
+    }
+
+    pub fn applied(&self) -> u64 {
+        self.applied
     }
 
     pub fn term(&self) -> u64 {
@@ -1749,6 +1795,14 @@ mod tests {
                 epoch: 4,
                 id: "t1".into(),
             },
+            Command::DeleteUser {
+                epoch: 5,
+                user: "ada".into(),
+            },
+            Command::DeleteRole {
+                epoch: 6,
+                role: "ops".into(),
+            },
         ];
         for command in commands {
             let bytes = command.encode();
@@ -1760,6 +1814,8 @@ mod tests {
         }
         assert_eq!(Command::decode(&[5]), None);
         assert_eq!(Command::decode(&[6]), None);
+        assert_eq!(Command::decode(&[10]), None);
+        assert_eq!(Command::decode(&[11]), None);
     }
 
     #[test]
@@ -2055,6 +2111,145 @@ mod tests {
             id: "t1".into(),
         });
         assert_eq!(meta.auth.epoch, 4);
+    }
+
+    #[test]
+    fn a_delete_user_removes_its_tokens_and_a_delete_role_keeps_the_users() {
+        let mut meta = Meta::default();
+        meta.apply(Command::PutUser {
+            epoch: 1,
+            user: User {
+                name: "ada".into(),
+                roles: vec!["ops".into()],
+            },
+        });
+        meta.apply(Command::PutUser {
+            epoch: 2,
+            user: User {
+                name: "lee".into(),
+                roles: vec!["ops".into()],
+            },
+        });
+        meta.apply(Command::PutRole {
+            epoch: 3,
+            role: Role {
+                name: "ops".into(),
+                grants: vec![grant(Permission::Publish, Pattern::Stem("s/".into()))],
+            },
+        });
+        meta.apply(Command::Mint {
+            epoch: 4,
+            token: TokenRecord {
+                id: "t1".into(),
+                secret_hash: [2; 32],
+                user: "ada".into(),
+                grants: vec![],
+            },
+        });
+        meta.apply(Command::Mint {
+            epoch: 5,
+            token: TokenRecord {
+                id: "t2".into(),
+                secret_hash: [3; 32],
+                user: "lee".into(),
+                grants: vec![],
+            },
+        });
+        let with_both = meta.clone();
+        meta.apply(Command::DeleteUser {
+            epoch: 5,
+            user: "ada".into(),
+        });
+        assert_eq!(meta, with_both);
+        meta.apply(Command::DeleteUser {
+            epoch: 7,
+            user: "ada".into(),
+        });
+        assert_eq!(meta, with_both);
+        meta.apply(Command::DeleteUser {
+            epoch: 6,
+            user: "ada".into(),
+        });
+        assert_eq!(meta.auth.epoch, 6);
+        assert!(!meta.auth.users.contains_key("ada"));
+        assert!(meta.auth.users.contains_key("lee"));
+        assert!(!meta.auth.tokens.contains_key("t1"));
+        assert!(meta.auth.tokens.contains_key("t2"));
+        let without_ada = meta.clone();
+        meta.apply(Command::DeleteRole {
+            epoch: 6,
+            role: "ops".into(),
+        });
+        assert_eq!(meta, without_ada);
+        meta.apply(Command::DeleteRole {
+            epoch: 8,
+            role: "ops".into(),
+        });
+        assert_eq!(meta, without_ada);
+        meta.apply(Command::DeleteRole {
+            epoch: 7,
+            role: "ops".into(),
+        });
+        assert_eq!(meta.auth.epoch, 7);
+        assert!(!meta.auth.roles.contains_key("ops"));
+        assert!(meta.auth.users.contains_key("lee"));
+        let after_role = meta.clone();
+        meta.apply(Command::DeleteUser {
+            epoch: 8,
+            user: "ada".into(),
+        });
+        assert_eq!(meta, after_role);
+        meta.apply(Command::DeleteRole {
+            epoch: 8,
+            role: "ghost".into(),
+        });
+        assert_eq!(meta, after_role);
+        meta.apply(Command::Mint {
+            epoch: 8,
+            token: TokenRecord {
+                id: "admin".into(),
+                secret_hash: [4; 32],
+                user: "lee".into(),
+                grants: vec![],
+            },
+        });
+        assert_eq!(meta, after_role);
+        meta.apply(Command::Mint {
+            epoch: 8,
+            token: TokenRecord {
+                id: "t3".into(),
+                secret_hash: [4; 32],
+                user: "lee".into(),
+                grants: vec![],
+            },
+        });
+        assert!(meta.auth.tokens.contains_key("t3"));
+    }
+
+    #[test]
+    fn the_auth_snapshot_is_refused_when_it_carries_the_admin_token() {
+        let mut meta = Meta::default();
+        let mut base = populated();
+        base.epoch = 1;
+        meta.apply(Command::Auth(base));
+        let before = meta.clone();
+        let mut snapshot = populated();
+        snapshot.epoch = 2;
+        snapshot.tokens.insert(
+            "admin".into(),
+            TokenRecord {
+                id: "admin".into(),
+                secret_hash: [9; 32],
+                user: "ada".into(),
+                grants: vec![],
+            },
+        );
+        meta.apply(Command::Auth(snapshot));
+        assert_eq!(meta, before);
+        assert_eq!(meta.auth.epoch, 1);
+        assert_eq!(meta.version, 1);
+        assert_eq!(meta.auth, before.auth);
+        assert!(!meta.auth.tokens.contains_key("admin"));
     }
 
     #[test]

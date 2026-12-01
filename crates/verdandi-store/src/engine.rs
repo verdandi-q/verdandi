@@ -1795,7 +1795,9 @@ impl<F: Fs + Clone> Engine<F> {
             reply.send(Err(Error::Empty)).ok();
             return;
         }
-        if messages.iter().any(|m| !names::publishable(&m.stream))
+        if messages
+            .iter()
+            .any(|m| !names::system_publishable(&m.stream))
             || key
                 .as_ref()
                 .is_some_and(|k| k.scope != BULK && messages.iter().any(|m| m.stream != k.scope))
@@ -3222,5 +3224,52 @@ mod tests {
             reply,
         });
         assert!(engine.acked.is_empty(), "the ack buckets stay");
+    }
+
+    #[test]
+    fn an_internal_publish_writes_the_audit_stream_and_other_underscore_names_stay_refused() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let (engine, handle) = runtime
+            .block_on(Engine::open(
+                RealFs,
+                tmp.path(),
+                Arc::new(TestClock::new(1_000)),
+                Box::new(OsRandom),
+            ))
+            .expect("open");
+        runtime.spawn(engine.run());
+        runtime.block_on(async move {
+            let audit = NewMessage {
+                stream: names::AUDIT.to_owned(),
+                headers: Vec::new(),
+                value: b"line".to_vec(),
+                timing: Timing::default(),
+            };
+            handle
+                .publish(vec![audit], None)
+                .await
+                .expect("the internal publish");
+            let found = handle
+                .scan(names::AUDIT.to_owned(), Bound::Unbounded, 10)
+                .await
+                .expect("the scan");
+            assert_eq!(found.len(), 1, "{}", found.len());
+            let read = handle.read(&found).await.expect("the read");
+            let message = read[0].as_ref().expect("the message");
+            assert_eq!(message.value, b"line");
+            let other = NewMessage {
+                stream: "_other".to_owned(),
+                headers: Vec::new(),
+                value: b"x".to_vec(),
+                timing: Timing::default(),
+            };
+            assert_eq!(handle.publish(vec![other], None).await, Err(Error::BadName));
+        });
     }
 }

@@ -146,7 +146,8 @@ pub async fn call(request: RequestBuilder) -> Reply {
     let body = if bytes.is_empty() {
         Value::Null
     } else {
-        serde_json::from_slice(&bytes).expect("a JSON body")
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|e| panic!("a JSON body: {e:?}: {}", String::from_utf8_lossy(&bytes)))
     };
     Reply {
         status,

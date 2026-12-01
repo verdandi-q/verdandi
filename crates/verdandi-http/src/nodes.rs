@@ -11,7 +11,7 @@ use serde_json::json;
 use tokio::sync::oneshot;
 
 use crate::error::Fail;
-use crate::hello::Cluster;
+use crate::hello::{Cluster, bearer_key};
 use crate::route::Route;
 
 #[derive(Clone, Debug, Serialize)]
@@ -39,14 +39,6 @@ pub enum Reply {
 
 pub type Ask = Box<dyn Fn(Op) -> oneshot::Receiver<Reply> + Send + Sync>;
 
-fn unauthorised() -> Fail {
-    Fail::new(
-        StatusCode::UNAUTHORIZED,
-        "the cluster key is missing or wrong",
-        "send Authorization: Bearer <cluster key>",
-    )
-}
-
 fn node_id(path: Result<Path<String>, PathRejection>) -> Result<u64, Fail> {
     path.ok()
         .and_then(|Path(text)| text.parse().ok())
@@ -70,15 +62,9 @@ async fn ask(cluster: &Cluster, op: Op) -> Result<Reply, Fail> {
     ask(op).await.map_err(|_| down())
 }
 
-fn gate(cluster: &Arc<Cluster>, headers: &HeaderMap, hop_ok: bool) -> Result<Option<Route>, Fail> {
-    let route = Route::of(Some(Extension(cluster.clone())), headers)?;
-    let bearer = crate::hello::bearer_ok(cluster, headers);
-    let hop = hop_ok && route.as_ref().is_some_and(|r| r.hop);
-    if bearer || hop {
-        Ok(route)
-    } else {
-        Err(unauthorised())
-    }
+fn gate(cluster: &Arc<Cluster>, headers: &HeaderMap) -> Result<Option<Route>, Fail> {
+    bearer_key(cluster, headers)?;
+    Route::of(Some(Extension(cluster.clone())), headers)
 }
 
 pub async fn get(
@@ -86,7 +72,7 @@ pub async fn get(
     headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
 ) -> Result<Response, Fail> {
-    gate(&cluster, &headers, false)?;
+    gate(&cluster, &headers)?;
     let node = node_id(path)?;
     match ask(&cluster, Op::Info(node)).await? {
         Reply::Info(Some(info)) => Ok(Json(info).into_response()),
@@ -103,7 +89,7 @@ pub async fn drain(
     headers: HeaderMap,
     path: Result<Path<String>, PathRejection>,
 ) -> Result<Response, Fail> {
-    let route = gate(&cluster, &headers, true)?;
+    let route = gate(&cluster, &headers)?;
     let node = node_id(path)?;
     let me = route.as_ref().map_or(0, |r| r.me());
     if node == me {
@@ -142,7 +128,7 @@ pub async fn accept_loss(
     path: Result<Path<String>, PathRejection>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, Fail> {
-    gate(&cluster, &headers, false)?;
+    gate(&cluster, &headers)?;
     let node = node_id(path)?;
     if query.get("confirm").map(String::as_str) != Some(node.to_string().as_str()) {
         return Err(Fail::bad(

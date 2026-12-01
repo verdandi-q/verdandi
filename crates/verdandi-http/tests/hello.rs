@@ -3,7 +3,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use reqwest::StatusCode;
 use tokio::net::TcpListener;
-use verdandi_http::{Cluster, Node};
+use verdandi_core::auth::admin_token;
+use verdandi_http::{AuthView, Cluster, Node};
 use verdandi_net::{Hello, Reply, open_members, seal, seal_members};
 
 const KEY: &[u8] = b"0123456789abcdef0123456789abcdef";
@@ -50,11 +51,18 @@ fn cluster() -> Arc<Cluster> {
         },
     )
     .unwrap();
-    Arc::new(Cluster::new(
-        KEY.to_vec(),
-        Box::new(move |_| reply.clone()),
-        Box::new(|| "{}".into()),
-    ))
+    Arc::new(
+        Cluster::new(
+            KEY.to_vec(),
+            Box::new(move |_| reply.clone()),
+            Box::new(|| "{}".into()),
+        )
+        .with_auth(Box::new(|| AuthView {
+            users: Vec::new(),
+            roles: Vec::new(),
+            tokens: Vec::new(),
+        })),
+    )
 }
 
 async fn post(url: &str, body: Vec<u8>) -> reqwest::Response {
@@ -101,18 +109,25 @@ async fn a_stale_future_foreign_or_large_hello_is_refused() {
 }
 
 #[tokio::test]
-async fn the_status_route_needs_the_cluster_key() {
+async fn the_status_route_needs_the_admin_token() {
     let url = start(Some(cluster())).await;
     let open = reqwest::get(format!("{url}/s/_vd.status")).await.unwrap();
     assert_eq!(open.status(), StatusCode::UNAUTHORIZED);
     let key = String::from_utf8(KEY.to_vec()).unwrap();
-    let closed = reqwest::Client::new()
+    let raw = reqwest::Client::new()
         .get(format!("{url}/s/_vd.status"))
         .bearer_auth(key)
         .send()
         .await
         .unwrap();
-    assert_eq!(closed.status(), StatusCode::OK);
+    assert_eq!(raw.status(), StatusCode::UNAUTHORIZED);
+    let admin = reqwest::Client::new()
+        .get(format!("{url}/s/_vd.status"))
+        .bearer_auth(admin_token(KEY))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin.status(), StatusCode::OK);
 }
 
 #[tokio::test]

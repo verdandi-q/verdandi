@@ -8,7 +8,10 @@ use axum::body::Bytes;
 use axum::extract::Extension;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
-use verdandi_core::auth::{TokenRecord, admin_token, hash_secret, parse};
+use serde_json::json;
+use verdandi_core::auth::{
+    TokenRecord, admin_token, digests_equal, hash_secret, hkdf_sha256, parse,
+};
 use verdandi_net::{Hello, open};
 
 use crate::auth::{AuthFn, ProposeFn, RandomFn};
@@ -17,13 +20,18 @@ use crate::error::Fail;
 pub const SKEW_MS: u64 = 30_000;
 const SEEN_FOR: Duration = Duration::from_secs(60);
 const SEEN_MAX: usize = 4096;
+const DENIED_EVERY: Duration = Duration::from_secs(1);
 
 pub const HOP_ADDR: &str = "hop";
+
+const BEARER_INFO: &[u8] = b"verdandi bearer key";
 
 type PressureFn = Box<dyn Fn() -> (Option<u64>, Option<u64>) + Send + Sync>;
 
 type CopiesFn = Box<dyn Fn() -> (u8, u8, u8) + Send + Sync>;
 type PeersFn = Box<dyn Fn() -> crate::route::Peers + Send + Sync>;
+
+pub type AuditFn = Box<dyn Fn(String) + Send + Sync>;
 
 pub struct Cluster {
     pub(crate) key: Vec<u8>,
@@ -39,6 +47,8 @@ pub struct Cluster {
     pub(crate) auth: Option<AuthFn>,
     pub(crate) propose: Option<ProposeFn>,
     pub(crate) random: Option<RandomFn>,
+    pub(crate) audit: Option<AuditFn>,
+    denied: Mutex<HashMap<String, Instant>>,
     admin: OnceLock<TokenRecord>,
 }
 
@@ -67,6 +77,8 @@ impl Cluster {
             auth: None,
             propose: None,
             random: None,
+            audit: None,
+            denied: Mutex::default(),
             admin: OnceLock::new(),
         }
     }
@@ -116,6 +128,42 @@ impl Cluster {
         self
     }
 
+    pub fn with_audit(mut self, audit: AuditFn) -> Cluster {
+        self.audit = Some(audit);
+        self
+    }
+
+    pub(crate) fn audit(&self, event: &str, token: Option<&str>, detail: Option<&str>) {
+        let Some(audit) = &self.audit else {
+            return;
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let at_ms = u64::try_from(now).unwrap_or(0);
+        let Ok(line) = serde_json::to_string(&json!({
+            "at_ms": at_ms,
+            "event": event,
+            "token": token,
+            "detail": detail,
+        })) else {
+            return;
+        };
+        audit(line);
+    }
+
+    pub(crate) fn audit_denied(&self, token: Option<&str>) {
+        let key = token.unwrap_or("none").to_owned();
+        let mut denied = self.denied.lock().unwrap();
+        denied.retain(|_, at| at.elapsed() < DENIED_EVERY);
+        if denied.contains_key(&key) || denied.len() >= SEEN_MAX {
+            return;
+        }
+        denied.insert(key, Instant::now());
+        drop(denied);
+        self.audit("denied", token, None);
+    }
+
     pub(crate) fn admin(&self) -> &TokenRecord {
         self.admin.get_or_init(|| {
             let (_, secret) = parse(&admin_token(&self.key)).expect("the admin token parses");
@@ -161,20 +209,30 @@ fn refuse(status: StatusCode, why: &'static str) -> Fail {
     Fail::new(status, why, "send a fresh sealed hello")
 }
 
-pub(crate) fn bearer_ok(cluster: &Cluster, headers: &HeaderMap) -> bool {
-    let Some(token) = headers
+pub(crate) fn bearer_key(cluster: &Cluster, headers: &HeaderMap) -> Result<(), Fail> {
+    if cluster.auth.is_some() {
+        return Ok(());
+    }
+    let sent = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-    else {
-        return false;
-    };
-    let (a, b) = (token.as_bytes(), cluster.key.as_slice());
-    let mut diff = a.len() ^ b.len();
-    for i in 0..a.len().max(b.len()) {
-        diff |= usize::from(a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0));
+        .map(|v| key_digest(v.as_bytes()));
+    let want = key_digest(&cluster.key);
+    if sent.is_some_and(|sent| digests_equal(&sent, &want)) {
+        return Ok(());
     }
-    diff == 0
+    Err(Fail::new(
+        StatusCode::UNAUTHORIZED,
+        "the bearer is missing or it is not the cluster key",
+        "send Authorization: Bearer <cluster key>",
+    ))
+}
+
+fn key_digest(key: &[u8]) -> [u8; 32] {
+    let mut secret = [0u8; 24];
+    hkdf_sha256(key, BEARER_INFO, &mut secret);
+    hash_secret(&secret)
 }
 
 pub async fn hello(
@@ -202,12 +260,7 @@ pub async fn status(
     Extension(cluster): Extension<Arc<Cluster>>,
     headers: HeaderMap,
 ) -> Result<String, Fail> {
-    if !bearer_ok(&cluster, &headers) {
-        return Err(refuse(
-            StatusCode::UNAUTHORIZED,
-            "the cluster key is missing or wrong",
-        ));
-    }
+    bearer_key(&cluster, &headers)?;
     Ok((cluster.status)())
 }
 

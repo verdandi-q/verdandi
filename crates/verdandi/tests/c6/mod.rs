@@ -6,15 +6,28 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use reqwest::header::{AUTHORIZATION, HeaderMap};
 use reqwest::{Client, StatusCode};
 use serde_json::Value;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
+use verdandi_core::auth::admin_token;
 
 pub const KEY: &str = "0123456789abcdef0123456789abcdef";
 pub const STREAM: &str = "c6";
 const LB_IP: &str = "127.0.0.200";
+
+fn auth_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        AUTHORIZATION,
+        format!("Bearer {}", admin_token(KEY.as_bytes()))
+            .parse()
+            .expect("a header value"),
+    );
+    headers
+}
 
 pub struct Node {
     pub ip: String,
@@ -142,7 +155,10 @@ async fn forward(listener: TcpListener, nodes: Vec<Switch>) {
 }
 
 async fn probe(ip: String, ready: Arc<AtomicBool>, pin: Arc<AtomicBool>) {
-    let http = Client::new();
+    let http = Client::builder()
+        .default_headers(auth_headers())
+        .build()
+        .expect("client");
     loop {
         let reply = http
             .get(format!("http://{ip}:8080/readyz"))
@@ -158,7 +174,6 @@ async fn probe(ip: String, ready: Arc<AtomicBool>, pin: Arc<AtomicBool>) {
 pub async fn status(http: &Client, ip: &str) -> Option<(u64, BTreeSet<u64>)> {
     let reply = http
         .get(format!("http://{ip}:8080/s/_vd.status"))
-        .bearer_auth(KEY)
         .timeout(Duration::from_secs(2))
         .send()
         .await
@@ -211,6 +226,7 @@ impl Cluster {
         let http = Client::builder()
             .pool_max_idle_per_host(0)
             .timeout(Duration::from_secs(8))
+            .default_headers(auth_headers())
             .build()
             .expect("client");
         Cluster {

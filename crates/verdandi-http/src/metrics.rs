@@ -22,9 +22,11 @@ fn family(out: &mut String, name: &str, help: &str) {
     get,
     path = "/metrics",
     summary = "Metrics in Prometheus text format",
+    description = "Needs the Nodes permission when tokens are on. Send Authorization: Bearer <token>.",
     responses(
         (status = 200, description = "The metrics", content_type = "text/plain; version=0.0.4", body = String),
-        (status = 403, description = "The Host is not an IP address or localhost", body = ErrorBody),
+        (status = 401, description = "The token is missing or it is not valid", body = ErrorBody),
+        (status = 403, description = "The Host is not an IP address or localhost, or the token does not allow this request", body = ErrorBody),
         (status = 503, description = "The node is starting or stopping", body = ErrorBody),
     )
 )]

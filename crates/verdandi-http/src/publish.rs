@@ -15,7 +15,7 @@ use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 use utoipa::{IntoParams, ToSchema};
-use verdandi_core::{Timing, nth_id};
+use verdandi_core::{Timing, names, nth_id};
 use verdandi_store::block::{BLOCK_HEADER_LEN, MAX_BLOCK};
 use verdandi_store::engine::{BULK, Error, Handle, Key, NewMessage};
 use verdandi_store::records;
@@ -92,6 +92,9 @@ pub async fn publish(
 ) -> Result<Response, Fail> {
     let handle = ready(&node)?;
     let Path(stream) = path.map_err(|e| Fail::bad(e.body_text(), "check the stream name"))?;
+    if !names::publishable(&stream) {
+        return Err(Error::BadName.into());
+    }
     let Query(options) = query.map_err(query_error)?;
     let body = read(body).await?;
     let timing = timing(&options, handle.now_ms())?;
@@ -176,6 +179,9 @@ pub async fn bulk(
     let messages = items
         .into_iter()
         .map(|item| {
+            if !names::publishable(&item.stream) {
+                return Err(Error::BadName.into());
+            }
             let mut headers = kept.clone();
             for (name, value) in item.headers {
                 let name = name.to_ascii_lowercase();

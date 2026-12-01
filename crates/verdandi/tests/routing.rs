@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use reqwest::header::{AUTHORIZATION, HeaderMap};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir_in};
@@ -10,6 +11,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use verdandi::runner::{Runner, own_id};
+use verdandi_core::auth::admin_token;
 use verdandi_http::Node;
 use verdandi_store::engine::{Engine, OsRandom, WallClock};
 use verdandi_store::fs::RealFs;
@@ -129,7 +131,14 @@ async fn http_routes_across_three_nodes_and_a_lone_node_refuses_a_publish() {
     }
     let dirs = [tempdir(), tempdir(), tempdir()];
     let [a, b, c] = cluster(&dirs).await;
-    let client = Client::new();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        AUTHORIZATION,
+        format!("Bearer {}", admin_token(KEY))
+            .parse()
+            .expect("a header value"),
+    );
+    let client = Client::builder().default_headers(headers).build().unwrap();
     assert!(take(&client, &a.url).await.is_none());
     timeout(BOUND, async {
         while !matches!(

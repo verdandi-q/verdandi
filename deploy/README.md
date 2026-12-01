@@ -62,7 +62,7 @@ On scale-in, the lifecycle hook `verdandi-stop` holds the instance. A small serv
 
 ## HTTPS
 
-By default the load balancer listens on plain HTTP, port 80. Plain HTTP sends the cluster-key bearer token of the `/n/` routes in clear. Use plain HTTP only on a trusted network.
+By default the load balancer listens on plain HTTP, port 80. Plain HTTP sends the admin token of the `/n/` routes in clear. Use plain HTTP only on a trusted network.
 
 Set `CertificateArn` to listen on HTTPS, port 443. Clients then use port 443 only. Use a DNS name that the certificate covers, not the load balancer name.
 The nodes still reach the load balancer on HTTP, port 80, because they have no TLS client. The security group allows port 80 from the nodes only.

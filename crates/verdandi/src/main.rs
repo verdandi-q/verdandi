@@ -10,10 +10,10 @@ use tokio::sync::watch;
 use tracing::Level;
 use verdandi::backup::{Backup, Source};
 use verdandi::runner::{Discovery, Runner, own_id};
-use verdandi_core::auth;
+use verdandi_core::{Timing, auth, names};
 use verdandi_http::{Node, OPEN_MODE};
 use verdandi_net::key_ok;
-use verdandi_store::engine::{Engine, OsRandom, Random, WallClock};
+use verdandi_store::engine::{Engine, NewMessage, OsRandom, Random, WallClock};
 use verdandi_store::fs::RealFs;
 
 #[global_allocator]
@@ -187,7 +187,21 @@ async fn run(cluster: Option<Cluster>, backup: Option<Backup>) -> anyhow::Result
         )
         .await
         .context("start the cluster node")?;
-        http_cluster = Some(Arc::new(started.cluster(c.key.as_bytes())));
+        let audit = handle.clone();
+        http_cluster = Some(Arc::new(started.cluster(c.key.as_bytes()).with_audit(
+            Box::new(move |line: String| {
+                let handle = audit.clone();
+                tokio::spawn(async move {
+                    let message = NewMessage {
+                        stream: names::AUDIT.to_owned(),
+                        headers: vec![],
+                        value: line.into_bytes(),
+                        timing: Timing::default(),
+                    };
+                    handle.publish(vec![message], None).await.ok();
+                });
+            }),
+        )));
         runner = Some(Arc::new(started));
         early = Some((engine, handle));
     }

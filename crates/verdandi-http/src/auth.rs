@@ -12,13 +12,12 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use utoipa::ToSchema;
-use verdandi_core::auth::{
-    self, Grant, Pattern, Permission, Principal, Role, TokenRecord, User,
-};
+use verdandi_core::auth::{self, Grant, Pattern, Permission, Principal, Role, TokenRecord, User};
 use verdandi_core::lease::SettleError;
 
 use crate::error::{ErrorBody, Fail};
 use crate::hello::Cluster;
+use crate::root::wants_guide;
 
 pub struct AuthView {
     pub users: Vec<User>,
@@ -49,14 +48,12 @@ const ID_ATTEMPTS: usize = 8;
 
 const PERMISSIONS: &str =
     "give permission as one of Publish, Read, Consume, Manage, Destroy, Users, Tokens, Nodes";
-const PATTERNS: &str = "a pattern is a stream name, or a prefix with one trailing * (for example orders*)";
+const PATTERNS: &str =
+    "a pattern is a stream name, or a prefix with one trailing * (for example orders*)";
 const USER_BODY: &str = r#"send {"roles": ["a role"]}"#;
 const ROLE_BODY: &str = r#"send {"grants": [{"permission": "Publish", "pattern": "orders*"}]}"#;
 
-pub(crate) async fn gate(
-    mut request: Request,
-    cluster: Option<&Cluster>,
-) -> Result<Request, Fail> {
+pub(crate) async fn gate(mut request: Request, cluster: Option<&Cluster>) -> Result<Request, Fail> {
     let Some(cluster) = cluster else {
         return Ok(request);
     };
@@ -65,21 +62,33 @@ pub(crate) async fn gate(
     }
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
-    let grouped = Query::<Vec<(String, String)>>::try_from_uri(request.uri())
-        .is_ok_and(|q| q.iter().any(|(k, _)| k == "group"));
+    let group = Query::<Vec<(String, String)>>::try_from_uri(request.uri())
+        .ok()
+        .and_then(|query| {
+            query
+                .iter()
+                .find(|(name, _)| name == "group")
+                .map(|(_, value)| value.clone())
+        });
     if path == "/bulk" && method == Method::POST {
         let (parts, body) = request.into_parts();
         let bytes = buffered(body).await?;
-        let streams = serde_json::from_slice::<Vec<BulkItem>>(&bytes).ok().map(
-            |items| -> Vec<String> { items.into_iter().map(|item| item.stream).collect() },
-        );
+        let streams = serde_json::from_slice::<Vec<BulkItem>>(&bytes)
+            .ok()
+            .map(|items| -> Vec<String> { items.into_iter().map(|item| item.stream).collect() });
         request = Request::from_parts(parts, Body::from(bytes));
         let Some(streams) = streams else {
             return Ok(request);
         };
         return authorize(request, cluster, Need::Streams(streams)).await;
     }
-    let Some(need) = need(&method, &path, grouped) else {
+    if path == "/" && matches!(method, Method::GET | Method::HEAD) {
+        if wants_guide(request.headers()) {
+            return Ok(request);
+        }
+        return authorize(request, cluster, Need::AnyOf(Permission::Nodes)).await;
+    }
+    let Some(need) = need(&method, &path, group.as_deref()) else {
         return Ok(request);
     };
     authorize(request, cluster, need).await
@@ -109,57 +118,63 @@ async fn buffered(body: Body) -> Result<Bytes, Fail> {
 
 enum Need {
     Token,
+    Admin,
     On(Permission, String),
+    Take { stream: String },
     AnyOf(Permission),
     Receipt,
     Streams(Vec<String>),
 }
 
-fn need(method: &Method, path: &str, grouped: bool) -> Option<Need> {
+fn need(method: &Method, path: &str, group: Option<&str>) -> Option<Need> {
     let get = matches!(*method, Method::GET | Method::HEAD);
-    let change = matches!(*method, Method::PUT | Method::PATCH);
     if path == "/whoami" {
         return get.then_some(Need::Token);
     }
     if path == "/tokens" {
-        return get.then_some(Need::AnyOf(Permission::Tokens));
+        return matches!(*method, Method::GET | Method::POST)
+            .then_some(Need::AnyOf(Permission::Tokens));
     }
     if path == "/s/_auth" {
         return get.then_some(Need::AnyOf(Permission::Users));
+    }
+    if path == "/metrics" {
+        return get.then_some(Need::AnyOf(Permission::Nodes));
+    }
+    if path.starts_with("/n/") {
+        return (get || *method == Method::POST).then_some(Need::AnyOf(Permission::Nodes));
     }
     if path.starts_with("/tokens/") {
         return (*method == Method::DELETE).then_some(Need::AnyOf(Permission::Tokens));
     }
     if let Some(user) = path.strip_prefix("/u/") {
-        return (!user.is_empty() && (get || change || *method == Method::DELETE))
-            .then_some(Need::On(Permission::Users, user.to_owned()));
+        return users_need(method, user);
     }
     if let Some(role) = path.strip_prefix("/roles/") {
-        return (!role.is_empty() && (get || change || *method == Method::DELETE))
-            .then_some(Need::On(Permission::Users, role.to_owned()));
+        return users_need(method, role);
     }
     if path == "/s/_vd.status" {
-        return None;
+        return get.then_some(Need::AnyOf(Permission::Nodes));
     }
     if let Some(stream) = path.strip_prefix("/s/") {
-        let on = |permission| Need::On(permission, stream.to_owned());
         return match *method {
-            Method::POST => Some(on(Permission::Publish)),
-            Method::GET | Method::HEAD => Some(on(if grouped {
-                Permission::Consume
-            } else {
-                Permission::Read
-            })),
-            Method::PUT | Method::PATCH => Some(on(Permission::Manage)),
-            Method::DELETE => Some(on(Permission::Destroy)),
+            Method::POST => Some(Need::On(Permission::Publish, stream.to_owned())),
+            Method::GET | Method::HEAD => match group {
+                Some(_) => Some(Need::Take {
+                    stream: stream.to_owned(),
+                }),
+                None => Some(Need::On(Permission::Read, stream.to_owned())),
+            },
+            Method::PUT | Method::PATCH => Some(Need::On(Permission::Manage, stream.to_owned())),
+            Method::DELETE => Some(Need::On(Permission::Destroy, stream.to_owned())),
             _ => None,
         };
     }
-    if let Some(group) = path.strip_prefix("/g/") {
+    if let Some(name) = path.strip_prefix("/g/") {
         return match *method {
-            Method::GET | Method::HEAD => Some(Need::On(Permission::Read, group.to_owned())),
-            Method::PUT | Method::PATCH => Some(Need::On(Permission::Manage, group.to_owned())),
-            Method::DELETE => Some(Need::On(Permission::Destroy, group.to_owned())),
+            Method::GET | Method::HEAD => Some(Need::On(Permission::Read, name.to_owned())),
+            Method::PUT | Method::PATCH => Some(Need::On(Permission::Manage, name.to_owned())),
+            Method::DELETE => Some(Need::On(Permission::Destroy, name.to_owned())),
             _ => None,
         };
     }
@@ -167,6 +182,17 @@ fn need(method: &Method, path: &str, grouped: bool) -> Option<Need> {
         return matches!(*method, Method::POST | Method::DELETE).then_some(Need::Receipt);
     }
     None
+}
+
+fn users_need(method: &Method, name: &str) -> Option<Need> {
+    if name.is_empty() {
+        return None;
+    }
+    match *method {
+        Method::GET | Method::HEAD => Some(Need::On(Permission::Users, name.to_owned())),
+        Method::PUT | Method::PATCH | Method::DELETE => Some(Need::Admin),
+        _ => None,
+    }
 }
 
 async fn authorize(mut request: Request, cluster: &Cluster, need: Need) -> Result<Request, Fail> {
@@ -179,12 +205,23 @@ async fn authorize(mut request: Request, cluster: &Cluster, need: Need) -> Resul
     let view = snapshot(cluster);
     let mut records = view.tokens.clone();
     records.push(cluster.admin().clone());
+    let id = token
+        .as_deref()
+        .and_then(auth::parse)
+        .map(|(id, _)| id.to_owned());
     let Some(principal) =
         token.and_then(|token| Principal::resolve(&view.users, &view.roles, &records, &token))
     else {
+        cluster.audit_denied(id.as_deref());
         return Err(unauthorised());
     };
-    check(&principal, &need)?;
+    if let Err(fail) = check(&principal, &need) {
+        let status = fail.status();
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            cluster.audit_denied(id.as_deref());
+        }
+        return Err(fail);
+    }
     request.extensions_mut().insert(principal);
     Ok(request)
 }
@@ -192,11 +229,25 @@ async fn authorize(mut request: Request, cluster: &Cluster, need: Need) -> Resul
 fn check(principal: &Principal, need: &Need) -> Result<(), Fail> {
     match need {
         Need::Token => Ok(()),
+        Need::Admin => {
+            if matches!(principal, Principal::Admin) {
+                Ok(())
+            } else {
+                Err(denied())
+            }
+        }
         Need::On(permission, name) => {
             if principal.allowed(*permission, name) {
                 Ok(())
             } else {
                 Err(hidden_or_denied(*permission, name))
+            }
+        }
+        Need::Take { stream } => {
+            if principal.allowed(Permission::Consume, stream) {
+                Ok(())
+            } else {
+                Err(hidden_group())
             }
         }
         Need::AnyOf(permission) => {
@@ -227,7 +278,7 @@ fn check(principal: &Principal, need: &Need) -> Result<(), Fail> {
 fn hidden_or_denied(permission: Permission, name: &str) -> Fail {
     match permission {
         Permission::Read => hidden_stream(name),
-        Permission::Consume => hidden_group(name),
+        Permission::Consume => hidden_group(),
         _ => denied(),
     }
 }
@@ -274,12 +325,8 @@ fn hidden_stream(stream: &str) -> Fail {
     )
 }
 
-fn hidden_group(group: &str) -> Fail {
-    Fail::new(
-        StatusCode::NOT_FOUND,
-        format!("no group {group} exists"),
-        format!("take as the group to create it: GET /s/{{stream}}?group={group}"),
-    )
+fn hidden_group() -> Fail {
+    verdandi_store::engine::Error::NoGroup.into()
 }
 
 fn hidden_receipt() -> Fail {
@@ -311,7 +358,10 @@ fn no_token(id: &str) -> Fail {
 }
 
 fn snapshot(cluster: &Cluster) -> AuthView {
-    (cluster.auth.as_ref().expect("the auth routes run only with auth"))()
+    (cluster
+        .auth
+        .as_ref()
+        .expect("the auth routes run only with auth"))()
 }
 
 async fn propose(cluster: &Cluster, change: AuthChange) -> Result<(), Fail> {
@@ -358,8 +408,12 @@ fn grant_in(input: &GrantIn) -> Result<Grant, Fail> {
         )
     })?;
     let pattern = Pattern::parse(&input.pattern)
+        .filter(|_| !input.pattern.starts_with('_'))
         .ok_or_else(|| Fail::bad("the pattern is not valid", PATTERNS))?;
-    Ok(Grant { permission, pattern })
+    Ok(Grant {
+        permission,
+        pattern,
+    })
 }
 
 fn role_union(view: &AuthView, roles: &[String]) -> Vec<Grant> {
@@ -528,7 +582,12 @@ pub async fn mint(
         .users
         .iter()
         .find(|known| known.name == request.user)
-        .ok_or_else(|| no_user(&request.user))?;
+        .ok_or_else(|| {
+            Fail::bad(
+                format!("no user {} exists", request.user),
+                "create the user first: PUT /u/{user}",
+            )
+        })?;
     let mut grants = Vec::new();
     for input in &request.grants {
         grants.push(grant_in(input)?);
@@ -567,6 +626,7 @@ pub async fn mint(
         grants,
     };
     propose(&cluster, AuthChange::Mint(record)).await?;
+    cluster.audit("mint", Some(&id), None);
     Ok((
         StatusCode::CREATED,
         Json(json!({"id": id, "token": auth::format(&id, &secret)})),
@@ -598,7 +658,8 @@ pub async fn revoke(
     if !view.tokens.iter().any(|known| known.id == id) {
         return Err(no_token(&id));
     }
-    propose(&cluster, AuthChange::Revoke(id)).await?;
+    propose(&cluster, AuthChange::Revoke(id.clone())).await?;
+    cluster.audit("revoke", Some(&id), None);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -637,7 +698,7 @@ pub async fn get_user(
     put,
     path = "/u/{user}",
     summary = "Create or replace a user wholesale",
-    description = "Needs the Users permission for this user. Send Authorization: Bearer <token>.",
+    description = "Needs the administrator token. Send Authorization: Bearer <token>.",
     params(("user" = String, Path, description = "The user name")),
     request_body = RolesRequest,
     responses(
@@ -662,7 +723,7 @@ pub async fn put_user(
     patch,
     path = "/u/{user}",
     summary = "Replace a user wholesale",
-    description = "Needs the Users permission for this user. Send Authorization: Bearer <token>.",
+    description = "Needs the administrator token. Send Authorization: Bearer <token>.",
     params(("user" = String, Path, description = "The user name")),
     request_body = RolesRequest,
     responses(
@@ -687,7 +748,7 @@ pub async fn patch_user(
     delete,
     path = "/u/{user}",
     summary = "Remove a user",
-    description = "Needs the Users permission for this user. Send Authorization: Bearer <token>.",
+    description = "Needs the administrator token. Send Authorization: Bearer <token>.",
     params(("user" = String, Path, description = "The user name")),
     responses(
         (status = 200, description = "Removed", body = Object),
@@ -708,6 +769,7 @@ pub async fn delete_user(
         return Err(no_user(&name));
     }
     propose(&cluster, AuthChange::DeleteUser(name.clone())).await?;
+    cluster.audit("delete_user", None, Some(&name));
     Ok(Json(json!({"deleted": name})))
 }
 
@@ -745,7 +807,7 @@ pub async fn get_role(
     put,
     path = "/roles/{role}",
     summary = "Create or replace a role wholesale",
-    description = "Needs the Users permission for this role. Send Authorization: Bearer <token>.",
+    description = "Needs the administrator token. Send Authorization: Bearer <token>.",
     params(("role" = String, Path, description = "The role name")),
     request_body = GrantsRequest,
     responses(
@@ -770,7 +832,7 @@ pub async fn put_role(
     patch,
     path = "/roles/{role}",
     summary = "Replace a role wholesale",
-    description = "Needs the Users permission for this role. Send Authorization: Bearer <token>.",
+    description = "Needs the administrator token. Send Authorization: Bearer <token>.",
     params(("role" = String, Path, description = "The role name")),
     request_body = GrantsRequest,
     responses(
@@ -795,7 +857,7 @@ pub async fn patch_role(
     delete,
     path = "/roles/{role}",
     summary = "Remove a role",
-    description = "Needs the Users permission for this role. Send Authorization: Bearer <token>.",
+    description = "Needs the administrator token. Send Authorization: Bearer <token>.",
     params(("role" = String, Path, description = "The role name")),
     responses(
         (status = 200, description = "Removed", body = Object),
@@ -816,6 +878,7 @@ pub async fn delete_role(
         return Err(no_role(&name));
     }
     propose(&cluster, AuthChange::DeleteRole(name.clone())).await?;
+    cluster.audit("delete_role", None, Some(&name));
     Ok(Json(json!({"deleted": name})))
 }
 
@@ -827,11 +890,12 @@ async fn change_user(cluster: &Cluster, name: String, body: Body) -> Result<Json
     propose(
         cluster,
         AuthChange::PutUser(User {
-            name,
+            name: name.clone(),
             roles: request.roles,
         }),
     )
     .await?;
+    cluster.audit("put_user", None, Some(&name));
     Ok(Json(reply))
 }
 
@@ -844,6 +908,14 @@ async fn change_role(cluster: &Cluster, name: String, body: Body) -> Result<Json
         grants.push(grant_in(input)?);
     }
     let reply = json!({"name": name.clone(), "grants": grants_json(&grants)});
-    propose(cluster, AuthChange::PutRole(Role { name, grants })).await?;
+    propose(
+        cluster,
+        AuthChange::PutRole(Role {
+            name: name.clone(),
+            grants,
+        }),
+    )
+    .await?;
+    cluster.audit("put_role", None, Some(&name));
     Ok(Json(reply))
 }

@@ -65,7 +65,7 @@ const LINKS: [(&str, &str); 10] = [
     ("ready", "GET /readyz"),
 ];
 
-fn wants_guide(headers: &HeaderMap) -> bool {
+pub(crate) fn wants_guide(headers: &HeaderMap) -> bool {
     let accept = headers
         .get_all(header::ACCEPT)
         .iter()

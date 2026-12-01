@@ -19,7 +19,7 @@ use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, interval};
 use tracing::{debug, error, warn};
-use verdandi_control::{Control, Meta, Saved};
+use verdandi_control::{AuthState, Command, Control, Meta, Saved};
 use verdandi_core::Record;
 use verdandi_core::cluster::controller::{
     self, Controller, Floor, KEYED_MIN_COPIES, SOAK_MS, START,
@@ -30,7 +30,7 @@ use verdandi_core::cluster::view::{
     Body, GOSSIP_MS, LIFECYCLE, REBALANCE, SAMPLE_MS, SIGTERM, SPOT, View,
 };
 use verdandi_core::ids::SegmentId;
-use verdandi_http::{Cluster, Health, NodeInfo, Op, Peers, Reply};
+use verdandi_http::{AuthChange, AuthView, Cluster, Health, NodeInfo, Op, Peers, Reply};
 use verdandi_net::{
     ClusterId, Hello, Net, Reply as Welcome, Wire, open_members, seal, seal_members,
 };
@@ -39,7 +39,7 @@ use verdandi_node::{
     expired, node_sample,
 };
 use verdandi_store::block::{PAGE, align, decode_bytes};
-use verdandi_store::engine::Handle;
+use verdandi_store::engine::{Handle, OsRandom, Random};
 use verdandi_store::records::{self, Control as Stored};
 
 pub const METADATA_URL: &str = "http://169.254.169.254";
@@ -58,6 +58,15 @@ const COPY_WAIT: Duration = Duration::from_secs(3);
 const COPY_TRIES: u32 = 5;
 const COPY_COOL: Duration = Duration::from_secs(3);
 const COPY_EXTRA: Duration = Duration::from_secs(30);
+const PROPOSE_WAIT: Duration = Duration::from_secs(5);
+const UNCONFIRMED: &str = "unconfirmed";
+
+type Waiting = (
+    u64,
+    Instant,
+    Command,
+    oneshot::Sender<std::result::Result<(), String>>,
+);
 
 pub fn own_id(dir: &Path) -> Result<u64> {
     let me = once(&dir.join("node-id"), random_id)?;
@@ -127,6 +136,7 @@ pub struct Runner {
     addr: String,
     dir: PathBuf,
     seen: Arc<Mutex<Seen>>,
+    auth: Arc<Mutex<AuthState>>,
     net: Net,
     task: JoinHandle<()>,
     ended: Arc<Notify>,
@@ -296,6 +306,23 @@ async fn next_commit(data: &mut Option<Data>) -> Option<(SegmentId, u64, Vec<u8>
     }
 }
 
+fn confirmed(command: &Command, meta: &Meta) -> bool {
+    match command {
+        Command::PutUser { user, .. } => meta.auth.users.get(&user.name) == Some(user),
+        Command::PutRole { role, .. } => meta.auth.roles.get(&role.name) == Some(role),
+        Command::Mint { token, .. } => meta.auth.tokens.get(&token.id) == Some(token),
+        Command::Revoke { id, .. } => !meta.auth.tokens.contains_key(id),
+        Command::DeleteUser { user, .. } => !meta.auth.users.contains_key(user),
+        Command::DeleteRole { role, .. } => !meta.auth.roles.contains_key(role),
+        Command::Auth(state) => meta.auth == *state,
+        Command::Groups(_)
+        | Command::Holders(_)
+        | Command::Leader { .. }
+        | Command::Floor { .. }
+        | Command::Isr { .. } => true,
+    }
+}
+
 enum Platform {
     Facts {
         zone: String,
@@ -305,6 +332,10 @@ enum Platform {
     Signal(u8),
     Fetched(SegmentId),
     Ask(Op, oneshot::Sender<Reply>),
+    Propose {
+        command: Command,
+        reply: oneshot::Sender<std::result::Result<(), String>>,
+    },
 }
 
 async fn imds(client: &reqwest::Client, base: &str, token: &str, path: &str) -> Option<String> {
@@ -393,6 +424,9 @@ struct Driver {
     rx: Receiver<(u64, Wire, Msg)>,
     peers: Vec<u64>,
     seen: Arc<Mutex<Seen>>,
+    auth: Arc<Mutex<AuthState>>,
+    auth_version: u64,
+    waiters: Vec<Waiting>,
     origin_ms: u64,
     alive_base: u64,
     started: Instant,
@@ -480,6 +514,8 @@ impl Driver {
         let raft = raft.map_err(Error::other)?;
         let cluster = get::<ClusterId>(&part("cluster"))?;
         let applied = saved.applied;
+        let auth = Arc::new(Mutex::new(saved.meta.auth.clone()));
+        let auth_version = saved.meta.version;
         let members = saved.meta.members.clone();
         let floor = get::<(u64, u8)>(&part("floor"))?
             .map_or(START, |(epoch, value)| Floor { epoch, value });
@@ -626,6 +662,9 @@ impl Driver {
             rx,
             peers: peers.into_iter().map(|(id, _)| id).collect(),
             seen: seen.clone(),
+            auth,
+            auth_version,
+            waiters: Vec::new(),
             origin_ms,
             alive_base,
             started: Instant::now(),
@@ -705,7 +744,12 @@ impl Runner {
         driver.platform = rx;
         let ops = tx.clone();
         tokio::spawn(poll_metadata(metadata.to_owned(), tx));
-        let (me, seen, net) = (driver.me, driver.seen.clone(), driver.net.clone());
+        let (me, seen, net, auth) = (
+            driver.me,
+            driver.seen.clone(),
+            driver.net.clone(),
+            driver.auth.clone(),
+        );
         let addr = driver.node.view.own().body.address.clone();
         let ended = Arc::new(Notify::new());
         let signal = ended.clone();
@@ -721,6 +765,7 @@ impl Runner {
             addr,
             dir,
             seen,
+            auth,
             net,
             task,
             ended,
@@ -841,6 +886,38 @@ impl Runner {
             let _ = ops.send(Platform::Ask(op, tx));
             rx
         };
+        let cell = self.auth.clone();
+        let read_auth = move || {
+            let state = cell.lock().unwrap();
+            AuthView {
+                users: state.users.values().cloned().collect(),
+                roles: state.roles.values().cloned().collect(),
+                tokens: state.tokens.values().cloned().collect(),
+            }
+        };
+        let cell = self.auth.clone();
+        let ops = self.ops.clone();
+        let offer = move |change: AuthChange| {
+            let epoch = cell.lock().unwrap().epoch + 1;
+            let command = match change {
+                AuthChange::PutUser(user) => Command::PutUser { epoch, user },
+                AuthChange::PutRole(role) => Command::PutRole { epoch, role },
+                AuthChange::Mint(token) => Command::Mint { epoch, token },
+                AuthChange::Revoke(id) => Command::Revoke { epoch, id },
+                AuthChange::DeleteUser(user) => Command::DeleteUser { epoch, user },
+                AuthChange::DeleteRole(role) => Command::DeleteRole { epoch, role },
+            };
+            let (reply, wait) = oneshot::channel::<std::result::Result<(), String>>();
+            let _ = ops.send(Platform::Propose { command, reply });
+            Box::pin(async move { wait.await.unwrap_or(Err(UNCONFIRMED.to_owned())) })
+                as std::pin::Pin<
+                    Box<dyn std::future::Future<Output = std::result::Result<(), String>> + Send>,
+                >
+        };
+        let random = move |bytes: &mut [u8]| {
+            let mut rng = OsRandom;
+            let _ = rng.fill(bytes);
+        };
         Cluster::new(key.to_vec(), Box::new(hello), Box::new(status))
             .with_peers(Box::new(peers))
             .with_health(health)
@@ -848,6 +925,9 @@ impl Runner {
             .with_scale(Box::new(scale))
             .with_copies(Box::new(copies))
             .with_pressure(Box::new(pressure))
+            .with_auth(Box::new(read_auth))
+            .with_propose(Box::new(offer))
+            .with_random(Box::new(random))
     }
 
     pub async fn failed(&self) {
@@ -911,6 +991,14 @@ impl Drop for Runner {
 
 impl Driver {
     async fn run(mut self) -> Result<()> {
+        let out = self.drive().await;
+        for (_, _, _, reply) in std::mem::take(&mut self.waiters) {
+            let _ = reply.send(Err(UNCONFIRMED.to_owned()));
+        }
+        out
+    }
+
+    async fn drive(&mut self) -> Result<()> {
         let mut timer = interval(Duration::from_millis(STEP_MS));
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
@@ -926,6 +1014,28 @@ impl Driver {
                     }
                     self.on_frames(batch).await?;
                 }
+            }
+            self.flush_proposals();
+        }
+    }
+
+    fn flush_proposals(&mut self) {
+        if self.waiters.is_empty() {
+            return;
+        }
+        let applied = self.node.raft.applied();
+        let now = Instant::now();
+        for (index, deadline, command, reply) in std::mem::take(&mut self.waiters) {
+            if applied >= index {
+                let _ = reply.send(
+                    confirmed(&command, self.node.raft.meta())
+                        .then_some(())
+                        .ok_or_else(|| UNCONFIRMED.to_owned()),
+                );
+            } else if now >= deadline {
+                let _ = reply.send(Err(UNCONFIRMED.to_owned()));
+            } else {
+                self.waiters.push((index, deadline, command, reply));
             }
         }
     }
@@ -962,6 +1072,7 @@ impl Driver {
                 let _ = reply.send(answer);
                 Ok(())
             }
+            Platform::Propose { command, reply } => self.on_propose(command, reply),
             Platform::Facts {
                 zone,
                 instance_type,
@@ -978,6 +1089,26 @@ impl Driver {
                 Ok(())
             }
         }
+    }
+
+    fn on_propose(
+        &mut self,
+        command: Command,
+        reply: oneshot::Sender<std::result::Result<(), String>>,
+    ) -> Result<()> {
+        let refuse = || Err(UNCONFIRMED.to_owned());
+        if !self.node.raft.is_leader() {
+            let _ = reply.send(refuse());
+            return Ok(());
+        }
+        if self.node.raft.propose(&command).is_err() {
+            let _ = reply.send(refuse());
+            return Ok(());
+        }
+        let index = self.node.raft.last_index();
+        self.waiters
+            .push((index, Instant::now() + PROPOSE_WAIT, command, reply));
+        Ok(())
     }
 
     fn ask(&mut self, op: Op) -> Result<Reply> {
@@ -1054,7 +1185,12 @@ impl Driver {
             frames.push((to, msg, version));
             true
         });
-        let version = self.node.raft.meta().version;
+        let meta = self.node.raft.meta();
+        if meta.version != self.auth_version {
+            self.auth_version = meta.version;
+            *self.auth.lock().unwrap() = meta.auth.clone();
+        }
+        let version = meta.version;
         let Output {
             effects,
             frames: direct,
@@ -2333,7 +2469,7 @@ mod tests {
         let first = driver.node.view.latest().clone();
         assert!(first.disk_total > 0);
         let mut file = File::create(dir.path().join("ballast")).unwrap();
-        file.write_all(&vec![7u8; 16 << 20]).unwrap();
+        file.write_all(&vec![7u8; 64 << 20]).unwrap();
         file.sync_all().unwrap();
         driver
             .sample(now + SAMPLE_MS, run + SAMPLE_MS)
@@ -2362,5 +2498,263 @@ mod tests {
         assert!(!caught_up(&mut since, BTreeSet::from([1]), 100 + DIGEST_MS));
         assert!(caught_up(&mut since, BTreeSet::new(), 100 + DIGEST_MS));
         assert!(since.is_empty());
+    }
+
+    use verdandi_core::auth::{Grant, Pattern, Permission, Role, TokenRecord, User};
+    use verdandi_core::cluster::placement::Groups;
+
+    fn publish() -> Grant {
+        Grant {
+            permission: Permission::Publish,
+            pattern: Pattern::parse("orders*").unwrap(),
+        }
+    }
+
+    fn user(name: &str, roles: &[&str]) -> User {
+        User {
+            name: name.to_owned(),
+            roles: roles.iter().map(|r| r.to_string()).collect(),
+        }
+    }
+
+    fn role(name: &str) -> Role {
+        Role {
+            name: name.to_owned(),
+            grants: vec![publish()],
+        }
+    }
+
+    fn token(id: &str, secret: u8) -> TokenRecord {
+        TokenRecord {
+            id: id.to_owned(),
+            secret_hash: [secret; 32],
+            user: "alice".to_owned(),
+            grants: vec![publish()],
+        }
+    }
+
+    fn put_user(epoch: u64, roles: &[&str]) -> Command {
+        Command::PutUser {
+            epoch,
+            user: user("alice", roles),
+        }
+    }
+
+    fn minted_meta() -> Meta {
+        let mut meta = Meta::default();
+        meta.apply(Command::PutRole {
+            epoch: 1,
+            role: role("writer"),
+        });
+        meta.apply(put_user(2, &["writer"]));
+        meta.apply(Command::Mint {
+            epoch: 3,
+            token: token("t1", 1),
+        });
+        meta
+    }
+
+    #[test]
+    fn put_user_confirms_only_the_stored_user() {
+        let mut meta = Meta::default();
+        meta.apply(put_user(1, &["writer"]));
+        assert!(confirmed(&put_user(1, &["writer"]), &meta));
+        assert!(!confirmed(&put_user(1, &["reader"]), &meta));
+        assert!(!confirmed(&put_user(1, &["writer", "reader"]), &meta));
+        assert!(!confirmed(
+            &Command::PutUser {
+                epoch: 1,
+                user: user("bob", &["writer"])
+            },
+            &meta
+        ));
+    }
+
+    #[test]
+    fn a_same_epoch_rival_put_user_is_refused_by_apply_and_unconfirmed() {
+        let mut meta = Meta::default();
+        meta.apply(put_user(1, &["writer"]));
+        let rival = put_user(1, &["reader"]);
+        meta.apply(rival.clone());
+        assert!(!confirmed(&rival, &meta));
+        assert_eq!(meta.auth.users["alice"].roles, vec!["writer".to_owned()]);
+    }
+
+    #[test]
+    fn put_role_confirms_only_the_stored_role() {
+        let mut meta = Meta::default();
+        meta.apply(Command::PutRole {
+            epoch: 1,
+            role: role("writer"),
+        });
+        assert!(confirmed(
+            &Command::PutRole {
+                epoch: 1,
+                role: role("writer")
+            },
+            &meta
+        ));
+        let narrower = Role {
+            name: "writer".to_owned(),
+            grants: Vec::new(),
+        };
+        assert!(!confirmed(
+            &Command::PutRole {
+                epoch: 1,
+                role: narrower
+            },
+            &meta
+        ));
+        assert!(!confirmed(
+            &Command::PutRole {
+                epoch: 1,
+                role: role("reader")
+            },
+            &meta
+        ));
+    }
+
+    #[test]
+    fn mint_confirms_only_the_minted_record() {
+        let meta = minted_meta();
+        assert!(confirmed(
+            &Command::Mint {
+                epoch: 3,
+                token: token("t1", 1)
+            },
+            &meta
+        ));
+        assert!(!confirmed(
+            &Command::Mint {
+                epoch: 3,
+                token: token("t1", 2)
+            },
+            &meta
+        ));
+        assert!(!confirmed(
+            &Command::Mint {
+                epoch: 3,
+                token: token("t2", 1)
+            },
+            &meta
+        ));
+    }
+
+    #[test]
+    fn revoke_confirms_only_a_removed_token() {
+        let meta = minted_meta();
+        assert!(!confirmed(
+            &Command::Revoke {
+                epoch: 4,
+                id: "t1".to_owned()
+            },
+            &meta
+        ));
+        let mut gone = minted_meta();
+        gone.apply(Command::Revoke {
+            epoch: 4,
+            id: "t1".to_owned(),
+        });
+        assert!(confirmed(
+            &Command::Revoke {
+                epoch: 4,
+                id: "t1".to_owned()
+            },
+            &gone
+        ));
+    }
+
+    #[test]
+    fn delete_user_confirms_only_a_removed_user() {
+        let mut meta = Meta::default();
+        meta.apply(put_user(1, &["writer"]));
+        assert!(!confirmed(
+            &Command::DeleteUser {
+                epoch: 2,
+                user: "alice".to_owned()
+            },
+            &meta
+        ));
+        meta.apply(Command::DeleteUser {
+            epoch: 2,
+            user: "alice".to_owned(),
+        });
+        assert!(confirmed(
+            &Command::DeleteUser {
+                epoch: 2,
+                user: "alice".to_owned()
+            },
+            &meta
+        ));
+    }
+
+    #[test]
+    fn delete_role_confirms_only_a_removed_role() {
+        let mut meta = Meta::default();
+        meta.apply(Command::PutRole {
+            epoch: 1,
+            role: role("writer"),
+        });
+        assert!(!confirmed(
+            &Command::DeleteRole {
+                epoch: 2,
+                role: "writer".to_owned()
+            },
+            &meta
+        ));
+        meta.apply(Command::DeleteRole {
+            epoch: 2,
+            role: "writer".to_owned(),
+        });
+        assert!(confirmed(
+            &Command::DeleteRole {
+                epoch: 2,
+                role: "writer".to_owned()
+            },
+            &meta
+        ));
+    }
+
+    #[test]
+    fn auth_confirms_only_the_wholesale_state() {
+        let mut meta = Meta::default();
+        let mut state = AuthState {
+            epoch: 1,
+            ..AuthState::default()
+        };
+        state
+            .users
+            .insert("alice".to_owned(), user("alice", &["writer"]));
+        meta.apply(Command::Auth(state.clone()));
+        assert!(confirmed(&Command::Auth(state), &meta));
+        assert!(!confirmed(&Command::Auth(AuthState::default()), &meta));
+        assert!(!confirmed(
+            &Command::Auth(AuthState {
+                epoch: 2,
+                ..AuthState::default()
+            }),
+            &meta
+        ));
+    }
+
+    #[test]
+    fn non_auth_commands_confirm_without_checks() {
+        let meta = Meta::default();
+        assert!(confirmed(
+            &Command::Floor {
+                from: Floor { epoch: 0, value: 1 },
+                to: Floor { epoch: 1, value: 2 },
+            },
+            &meta
+        ));
+        assert!(confirmed(
+            &Command::Groups(Groups {
+                epoch: 0,
+                size: 0,
+                groups: Vec::new(),
+                stand_ins: Vec::new()
+            }),
+            &meta
+        ));
     }
 }

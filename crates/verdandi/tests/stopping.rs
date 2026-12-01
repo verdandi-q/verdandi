@@ -3,12 +3,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use reqwest::header::{AUTHORIZATION, HeaderMap};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir_in};
 use tokio::net::TcpListener;
 use tokio::time::{sleep, timeout};
 use verdandi::runner::{Runner, own_id};
+use verdandi_core::auth::admin_token;
 use verdandi_http::Node;
 use verdandi_store::engine::{Engine, OsRandom, WallClock};
 use verdandi_store::fs::RealFs;
@@ -83,7 +85,14 @@ async fn a_stopping_node_is_not_ready_refuses_publishes_and_still_settles() {
     })
     .await
     .expect("the cluster forms");
-    let client = Client::new();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        AUTHORIZATION,
+        format!("Bearer {}", admin_token(KEY))
+            .parse()
+            .expect("a header value"),
+    );
+    let client = Client::builder().default_headers(headers).build().unwrap();
     let url = format!("http://{}:8080", IPS[0]);
     let publish = |n: u64| {
         status(

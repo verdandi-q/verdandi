@@ -12,6 +12,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
+use verdandi_core::auth::admin_token;
 use verdandi_http::OPEN_MODE;
 use verdandi_net::key_ok;
 
@@ -496,7 +497,7 @@ fn spawn_node(dir: &Path, url: &str, ip: &str) -> Running {
 async fn status(http: &Client, ip: &str) -> Option<(u64, Option<u64>, BTreeSet<u64>)> {
     let reply = http
         .get(format!("http://{ip}:8080/s/_vd.status"))
-        .bearer_auth(KEY)
+        .bearer_auth(admin_token(KEY.as_bytes()))
         .timeout(Duration::from_secs(2))
         .send()
         .await

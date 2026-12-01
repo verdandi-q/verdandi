@@ -33,6 +33,12 @@ pub fn publishable(name: &str) -> bool {
     valid_name(name) && !name.starts_with('_') && !is_dead(name)
 }
 
+pub const AUDIT: &str = "_audit";
+
+pub fn system_publishable(name: &str) -> bool {
+    publishable(name) || name == AUDIT
+}
+
 pub fn is_dead(stream: &str) -> bool {
     stream.contains(DEAD_INFIX)
 }
@@ -153,6 +159,13 @@ mod tests {
         assert!(valid_pattern("a*b.c"));
         assert!(!valid_pattern("orders.?"));
         assert!(!valid_pattern("orders..*"));
+    }
+
+    #[test]
+    fn the_audit_stream_is_internal_only() {
+        assert!(system_publishable(AUDIT));
+        assert!(!publishable(AUDIT));
+        assert!(!system_publishable("_other"));
     }
 
     #[test]
