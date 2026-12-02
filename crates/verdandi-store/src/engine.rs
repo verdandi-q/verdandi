@@ -192,6 +192,12 @@ pub enum SettleBy {
     All,
 }
 
+pub struct Candidates {
+    pub runs: Vec<Location>,
+    pub uncovered: Vec<SegmentId>,
+    pub next: Option<(usize, Address)>,
+}
+
 type Reply<T> = oneshot::Sender<Result<T, Error>>;
 type Done = Box<dyn FnOnce(Result<(), Error>, u32) + Send>;
 type Cached = Option<(Address, Result<Vec<Message>, String>)>;
@@ -2152,6 +2158,95 @@ impl<F: Fs + Clone> Engine<F> {
                 Taken::Waiting { waiter, woken }
             }
             TakeOutcome::NoWork { register: None } => Taken::Empty,
+        })
+    }
+
+    pub async fn candidates(
+        &self,
+        streams: Vec<String>,
+        since_ms: u64,
+        until_ms: u64,
+        filter: Option<Filter>,
+        cursor: Option<(usize, Address)>,
+        batch: usize,
+    ) -> Result<Candidates, Error> {
+        for stream in &streams {
+            names::valid_name(stream)
+                .then_some(())
+                .ok_or(Error::BadName)?;
+        }
+        let state = self.core.state();
+        let mut runs = Vec::new();
+        let mut uncovered = BTreeSet::new();
+        let mut stop = None;
+        let mut more = false;
+        'outer: for (slot, stream) in streams.iter().enumerate() {
+            if cursor.as_ref().is_some_and(|(done, _)| *done > slot) {
+                continue;
+            }
+            let resume = cursor
+                .as_ref()
+                .filter(|(done, _)| *done == slot)
+                .map(|(_, at)| *at);
+            let Some(starts) = state.streams.get(stream) else {
+                continue;
+            };
+            let from_id = resume
+                .and_then(|at| state.chunks.get(&at))
+                .map(|chunk| chunk.first_id);
+            let tombstone = state.tombstone(stream);
+            for (first_id, start) in starts {
+                let behind = match from_id {
+                    Some(id) => *first_id <= id,
+                    None => resume.is_some_and(|at| *start <= at),
+                };
+                if behind {
+                    continue;
+                }
+                let Some(chunk) = state.chunks.get(start) else {
+                    uncovered.insert(start.segment);
+                    continue;
+                };
+                let Some(last_id) = chunk
+                    .count
+                    .checked_sub(1)
+                    .and_then(|n| nth_id(chunk.first_id, n))
+                else {
+                    uncovered.insert(start.segment);
+                    continue;
+                };
+                if last_id.ms() < since_ms || first_id.ms() > until_ms {
+                    continue;
+                }
+                if tombstone.is_some_and(|up_to| last_id <= up_to) {
+                    continue;
+                }
+                if let Some(filter) = &filter
+                    && let Some(entry) = self.fields.get(start.segment, stream)
+                    && start.position <= entry.covered_to
+                    && filter.definitely_false(entry)
+                {
+                    continue;
+                }
+                if batch > 0 && runs.len() == batch {
+                    more = true;
+                    break 'outer;
+                }
+                match self.index.locate(*start) {
+                    Some(location) => {
+                        runs.push(location);
+                        stop = Some((slot, *start));
+                    }
+                    None => {
+                        uncovered.insert(start.segment);
+                    }
+                }
+            }
+        }
+        Ok(Candidates {
+            runs,
+            uncovered: uncovered.into_iter().collect(),
+            next: if more { stop } else { None },
         })
     }
 
@@ -4301,5 +4396,365 @@ mod tests {
         engine.evict_fields(limit);
         assert!(engine.fields.get(old, "s").is_none());
         assert!(engine.fields.get(new, "s").is_some());
+    }
+
+    fn install(
+        engine: &mut Engine<RealFs>,
+        dir: &Path,
+        stream: &str,
+        segment: SegmentId,
+        first_id: MessageId,
+        count: u32,
+        position: u32,
+    ) -> Address {
+        let start = Address { segment, position };
+        let file: Arc<dyn FsFile> = Arc::new(
+            RealFs
+                .create(&dir.join(segment_file_name(segment)))
+                .expect("create"),
+        );
+        engine.index.add(segment, Arc::clone(&file));
+        engine.index.insert(
+            start,
+            Run {
+                stream: stream.to_owned(),
+                offset: PAGE,
+                len: 16,
+                count,
+                crc: 0,
+                first_id,
+                last_id: nth_id(first_id, count - 1).expect("id"),
+            },
+        );
+        engine.core.apply(
+            Record::Messages {
+                stream: stream.to_owned(),
+                segment,
+                first_position: position,
+                first_id,
+                count,
+                timing: Vec::new(),
+            },
+            first_id.ms(),
+        );
+        start
+    }
+
+    fn cover(engine: &mut Engine<RealFs>, segment: SegmentId, stream: &str, n: i64, to: u32) {
+        let messages = [numbered(0, n), numbered(1, n)];
+        engine.fields.insert(
+            segment,
+            stream.to_owned(),
+            Fields::build(segment, stream, &messages, to),
+        );
+    }
+
+    async fn all(engine: &Engine<RealFs>, batch: usize) -> Candidates {
+        engine
+            .candidates(vec!["s".to_owned()], 0, u64::MAX, None, None, batch)
+            .await
+            .expect("candidates")
+    }
+
+    #[test]
+    fn a_tombstoned_stream_returns_nothing_and_a_partial_tombstone_keeps_its_run() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (rt, mut engine) = opened(tmp.path());
+        let head = MessageId::new(1_000, 1, 0).expect("id");
+        install(
+            &mut engine,
+            tmp.path(),
+            "s",
+            SegmentId {
+                incarnation: 1,
+                seq: 1,
+            },
+            head,
+            2,
+            0,
+        );
+        let partial = install(
+            &mut engine,
+            tmp.path(),
+            "t",
+            SegmentId {
+                incarnation: 1,
+                seq: 2,
+            },
+            head,
+            2,
+            0,
+        );
+        engine.core.apply(
+            Record::Tombstone {
+                stream: "s".to_owned(),
+                up_to: nth_id(head, 1).expect("id"),
+            },
+            1_000,
+        );
+        engine.core.apply(
+            Record::Tombstone {
+                stream: "t".to_owned(),
+                up_to: head,
+            },
+            1_000,
+        );
+        let found = rt
+            .block_on(engine.candidates(
+                vec!["s".to_owned(), "t".to_owned()],
+                0,
+                u64::MAX,
+                None,
+                None,
+                10,
+            ))
+            .expect("candidates");
+        assert_eq!(found.runs.len(), 1, "the whole tombstone holds nothing");
+        assert_eq!(found.runs[0].start, partial);
+        assert!(found.uncovered.is_empty());
+        assert_eq!(found.next, None);
+    }
+
+    #[test]
+    fn two_incarnations_with_equal_ms_and_counter_are_both_candidates() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (rt, mut engine) = opened(tmp.path());
+        let old = install(
+            &mut engine,
+            tmp.path(),
+            "s",
+            SegmentId {
+                incarnation: 1,
+                seq: 1,
+            },
+            MessageId::new(1_000, 1, 0).expect("id"),
+            1,
+            0,
+        );
+        let new = install(
+            &mut engine,
+            tmp.path(),
+            "s",
+            SegmentId {
+                incarnation: 2,
+                seq: 1,
+            },
+            MessageId::new(1_000, 2, 0).expect("id"),
+            1,
+            0,
+        );
+        let found = rt.block_on(all(&engine, 10));
+        let segments: Vec<SegmentId> = found.runs.iter().map(|l| l.start.segment).collect();
+        assert_eq!(segments, [old.segment, new.segment]);
+    }
+
+    #[test]
+    fn a_run_above_covered_to_is_a_candidate_when_stale_bounds_would_prune_it() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (rt, mut engine) = opened(tmp.path());
+        let start = install(
+            &mut engine,
+            tmp.path(),
+            "s",
+            SegmentId {
+                incarnation: 1,
+                seq: 1,
+            },
+            MessageId::new(1_000, 1, 0).expect("id"),
+            2,
+            5,
+        );
+        cover(&mut engine, start.segment, "s", 5, 0);
+        let filter = Some(Filter::parse("value.n = 9").expect("filter"));
+        let found = rt
+            .block_on(engine.candidates(vec!["s".to_owned()], 0, u64::MAX, filter, None, 10))
+            .expect("candidates");
+        assert_eq!(found.runs.len(), 1);
+        assert_eq!(found.runs[0].start, start);
+    }
+
+    #[test]
+    fn a_run_with_definitely_false_bounds_is_skipped() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (rt, mut engine) = opened(tmp.path());
+        let start = install(
+            &mut engine,
+            tmp.path(),
+            "s",
+            SegmentId {
+                incarnation: 1,
+                seq: 1,
+            },
+            MessageId::new(1_000, 1, 0).expect("id"),
+            2,
+            0,
+        );
+        cover(&mut engine, start.segment, "s", 5, 1);
+        let stale = Some(Filter::parse("value.n = 9").expect("filter"));
+        let found = rt
+            .block_on(engine.candidates(vec!["s".to_owned()], 0, u64::MAX, stale, None, 10))
+            .expect("candidates");
+        assert!(found.runs.is_empty());
+        let fresh = Some(Filter::parse("value.n = 5").expect("filter"));
+        let found = rt
+            .block_on(engine.candidates(vec!["s".to_owned()], 0, u64::MAX, fresh, None, 10))
+            .expect("candidates");
+        assert_eq!(found.runs.len(), 1);
+        assert_eq!(found.runs[0].start, start);
+    }
+
+    #[test]
+    fn a_run_dropped_between_calls_is_uncovered_and_never_read() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (rt, mut engine) = opened(tmp.path());
+        let first = install(
+            &mut engine,
+            tmp.path(),
+            "s",
+            SegmentId {
+                incarnation: 1,
+                seq: 1,
+            },
+            MessageId::new(1_000, 1, 0).expect("id"),
+            1,
+            0,
+        );
+        let second = install(
+            &mut engine,
+            tmp.path(),
+            "s",
+            SegmentId {
+                incarnation: 1,
+                seq: 2,
+            },
+            MessageId::new(2_000, 1, 0).expect("id"),
+            1,
+            0,
+        );
+        let one = rt.block_on(all(&engine, 1));
+        assert_eq!(one.runs.len(), 1);
+        assert_eq!(one.runs[0].start, first);
+        assert_eq!(one.next, Some((0, first)));
+        engine.index.remove(second);
+        let two = rt
+            .block_on(engine.candidates(vec!["s".to_owned()], 0, u64::MAX, None, one.next, 10))
+            .expect("candidates");
+        assert!(two.runs.is_empty(), "the dropped run is not read");
+        assert_eq!(two.uncovered, vec![second.segment]);
+        assert_eq!(two.next, None);
+    }
+
+    #[test]
+    fn the_batch_cap_holds_and_the_next_cursor_continues_where_it_stopped() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (rt, mut engine) = opened(tmp.path());
+        let first = install(
+            &mut engine,
+            tmp.path(),
+            "s",
+            SegmentId {
+                incarnation: 1,
+                seq: 1,
+            },
+            MessageId::new(1_000, 1, 0).expect("id"),
+            1,
+            0,
+        );
+        let second = install(
+            &mut engine,
+            tmp.path(),
+            "s",
+            SegmentId {
+                incarnation: 1,
+                seq: 2,
+            },
+            MessageId::new(2_000, 1, 0).expect("id"),
+            1,
+            0,
+        );
+        let third = install(
+            &mut engine,
+            tmp.path(),
+            "s",
+            SegmentId {
+                incarnation: 1,
+                seq: 3,
+            },
+            MessageId::new(3_000, 1, 0).expect("id"),
+            1,
+            0,
+        );
+        let one = rt.block_on(all(&engine, 2));
+        let starts: Vec<Address> = one.runs.iter().map(|l| l.start).collect();
+        assert_eq!(starts, [first, second]);
+        assert_eq!(one.next, Some((0, second)));
+        let two = rt
+            .block_on(engine.candidates(vec!["s".to_owned()], 0, u64::MAX, None, one.next, 2))
+            .expect("candidates");
+        let starts: Vec<Address> = two.runs.iter().map(|l| l.start).collect();
+        assert_eq!(starts, [third]);
+        assert_eq!(two.next, None);
+    }
+
+    #[test]
+    fn a_millisecond_range_includes_a_run_that_starts_before_since_and_ends_after_it() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (rt, mut engine) = opened(tmp.path());
+        let start = install(
+            &mut engine,
+            tmp.path(),
+            "s",
+            SegmentId {
+                incarnation: 1,
+                seq: 1,
+            },
+            MessageId::new(999, 1, u16::MAX - 5).expect("id"),
+            200_000,
+            0,
+        );
+        let straddle = rt
+            .block_on(engine.candidates(vec!["s".to_owned()], 1_000, 2_000, None, None, 10))
+            .expect("candidates");
+        assert_eq!(straddle.runs.len(), 1);
+        assert_eq!(straddle.runs[0].start, start);
+        let after = rt
+            .block_on(engine.candidates(vec!["s".to_owned()], 2_000, 2_999, None, None, 10))
+            .expect("candidates");
+        assert!(after.runs.is_empty());
+        let before = rt
+            .block_on(engine.candidates(vec!["s".to_owned()], 100, 500, None, None, 10))
+            .expect("candidates");
+        assert!(before.runs.is_empty());
+    }
+
+    #[test]
+    fn an_invalid_stream_name_is_refused() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (rt, engine) = opened(tmp.path());
+        let refused = rt.block_on(engine.candidates(
+            vec!["bad name".to_owned()],
+            0,
+            u64::MAX,
+            None,
+            None,
+            10,
+        ));
+        assert!(matches!(refused, Err(Error::BadName)));
     }
 }

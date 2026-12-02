@@ -153,16 +153,16 @@ fn ids_below(first: MessageId, id: MessageId) -> u64 {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Chunk {
+pub struct Chunk {
     stream: String,
-    first_id: MessageId,
-    count: u32,
+    pub first_id: MessageId,
+    pub count: u32,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct State {
-    chunks: BTreeMap<Address, Chunk>,
-    streams: BTreeMap<String, BTreeMap<MessageId, Address>>,
+    pub chunks: BTreeMap<Address, Chunk>,
+    pub streams: BTreeMap<String, BTreeMap<MessageId, Address>>,
     timing: BTreeMap<Address, Timing>,
     tombstones: BTreeMap<String, MessageId>,
     groups: BTreeMap<String, GroupState>,
@@ -211,7 +211,7 @@ impl State {
             .filter(|(id, stream)| self.tombstone(stream).is_none_or(|t| *id > t))
     }
 
-    fn tombstone(&self, stream: &str) -> Option<MessageId> {
+    pub fn tombstone(&self, stream: &str) -> Option<MessageId> {
         self.tombstones
             .get(stream)
             .max(self.tombstones.get(names::origin(stream)))
