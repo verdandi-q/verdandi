@@ -238,6 +238,11 @@ async fn run(cluster: Option<Cluster>, backup: Option<Backup>) -> anyhow::Result
             }
         },
     };
+    let share = Arc::new(verdandi::push_share::PushShare::default());
+    if let Some(runner) = &runner {
+        runner.attach_push(share.clone());
+    }
+    tokio::spawn(verdandi_http::push::run(handle.clone(), ip, share.clone()));
     if runner.is_none() && backup.is_some() {
         handle
             .stored(Default::default())

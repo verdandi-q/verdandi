@@ -12,6 +12,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use utoipa::ToSchema;
+use verdandi_core::answers;
 use verdandi_core::auth::{self, Grant, Pattern, Permission, Principal, Role, TokenRecord, User};
 use verdandi_core::lease::SettleError;
 
@@ -181,6 +182,14 @@ fn need(method: &Method, path: &str, group: Option<&str>) -> Option<Need> {
     if path.starts_with("/r/") {
         return matches!(*method, Method::POST | Method::DELETE).then_some(Need::Receipt);
     }
+    if let Some(handle) = path.strip_prefix("/a/") {
+        return get.then_some(match answers::decode(handle) {
+            Some((stream, _)) => Need::On(Permission::Read, stream),
+            None => Need::Take {
+                stream: handle.to_owned(),
+            },
+        });
+    }
     None
 }
 
@@ -317,7 +326,7 @@ fn unconfirmed() -> Fail {
     verdandi_store::engine::Error::Unconfirmed.into()
 }
 
-fn hidden_stream(stream: &str) -> Fail {
+pub(crate) fn hidden_stream(stream: &str) -> Fail {
     Fail::new(
         StatusCode::NOT_FOUND,
         format!("no stream {stream} exists"),

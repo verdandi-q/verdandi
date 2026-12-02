@@ -15,12 +15,14 @@ use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 use utoipa::{IntoParams, ToSchema};
+use verdandi_core::answers;
 use verdandi_core::{Timing, names, nth_id};
 use verdandi_store::block::{BLOCK_HEADER_LEN, MAX_BLOCK};
 use verdandi_store::engine::{BULK, Error, Handle, Key, NewMessage};
 use verdandi_store::records;
 
 use crate::error::{ErrorBody, Fail, full};
+use crate::push;
 use crate::take::LIMIT_MAX;
 use crate::{Node, ready};
 
@@ -37,6 +39,10 @@ const ROOM: usize = MAX_BLOCK - BLOCK_HEADER_LEN;
 pub struct Options {
     delay: Option<String>,
     ttl: Option<String>,
+    #[serde(rename = "await")]
+    #[param(rename = "await")]
+    await_reply: Option<String>,
+    notify: Option<String>,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -57,6 +63,8 @@ pub(crate) struct Published {
     ids: Vec<String>,
     copies: u32,
     next: Next,
+    #[serde(rename = "await", skip_serializing_if = "Option::is_none")]
+    await_handle: Option<String>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -96,6 +104,7 @@ pub async fn publish(
         return Err(Error::BadName.into());
     }
     let Query(options) = query.map_err(query_error)?;
+    let awaiting = await_reply(&options).await?;
     let body = read(body).await?;
     let timing = timing(&options, handle.now_ms())?;
     let content_type = text(&headers, header::CONTENT_TYPE.as_str())?;
@@ -114,6 +123,15 @@ pub async fn publish(
     if let Some(typed) = typed {
         kept.push((header::CONTENT_TYPE.as_str().to_owned(), typed.to_owned()));
     }
+    if let Some(awaited) = &awaiting
+        && let Some(notify) = &awaited.notify
+    {
+        kept.push(("vd-notify".to_owned(), notify.clone()));
+    }
+    let prefix = awaiting.as_ref().map(|_| answers::prefix(&stream));
+    if let Some(prefix) = &prefix {
+        kept.push(("vd-await".to_owned(), prefix.clone()));
+    }
     let overhead = records::overhead_len(timing, &kept);
     let values: Vec<&[u8]> = match parsed {
         Some(raw) if raw.get().starts_with('[') => array(
@@ -127,6 +145,12 @@ pub async fn publish(
         Some(raw) => vec![raw.get().as_bytes()],
         None => vec![&body[..]],
     };
+    if awaiting.is_some() && values.len() != 1 {
+        return Err(Fail::bad(
+            "an awaitable publish is exactly one message",
+            "send one message: a JSON object, or an array with one element",
+        ));
+    }
     fits(
         values.len(),
         &kept,
@@ -138,7 +162,7 @@ pub async fn publish(
         .map(|value| message(&stream, kept.clone(), value, timing))
         .collect::<Result<Vec<_>, _>>()?;
     let key = idempotency(&headers, &stream)?;
-    send(handle, messages, key, &stream).await
+    send(handle, messages, key, &stream, prefix).await
 }
 
 #[utoipa::path(
@@ -167,6 +191,7 @@ pub async fn bulk(
 ) -> Result<Response, Fail> {
     let handle = ready(&node)?;
     let Query(options) = query.map_err(query_error)?;
+    let awaiting = await_reply(&options).await?;
     let body = read(body).await?;
     let timing = timing(&options, handle.now_ms())?;
     let kept = kept(&headers)?;
@@ -176,6 +201,15 @@ pub async fn bulk(
         |i: &Item| overhead.saturating_add(i.value.get().len()),
         r#"send a JSON array of {"stream": …, "value": …, "headers": {…}}"#,
     )?;
+    if awaiting.is_some() && items.len() != 1 {
+        return Err(Fail::bad(
+            "an awaitable publish is exactly one message",
+            "send an array with one item",
+        ));
+    }
+    let prefix = awaiting
+        .is_some()
+        .then(|| answers::prefix(&items[0].stream));
     let messages = items
         .into_iter()
         .map(|item| {
@@ -185,6 +219,9 @@ pub async fn bulk(
             let mut headers = kept.clone();
             for (name, value) in item.headers {
                 let name = name.to_ascii_lowercase();
+                if name.starts_with("vd-") {
+                    return Err(reserved(&name));
+                }
                 if !token(&name) {
                     return Err(bad_name(&name));
                 }
@@ -196,11 +233,20 @@ pub async fn bulk(
                 }
             }
             unique(&headers)?;
+            if let Some(awaited) = &awaiting {
+                if let Some(notify) = &awaited.notify {
+                    headers.push(("vd-notify".to_owned(), notify.clone()));
+                }
+                headers.push((
+                    "vd-await".to_owned(),
+                    prefix.as_ref().expect("a prefix").clone(),
+                ));
+            }
             message(&item.stream, headers, item.value.get().as_bytes(), timing)
         })
         .collect::<Result<Vec<_>, _>>()?;
     let key = idempotency(&headers, BULK)?;
-    send(handle, messages, key, "{stream}").await
+    send(handle, messages, key, "{stream}", prefix).await
 }
 
 async fn send(
@@ -208,6 +254,7 @@ async fn send(
     messages: Vec<NewMessage>,
     key: Option<Key>,
     stream: &str,
+    await_prefix: Option<String>,
 ) -> Result<Response, Fail> {
     let published = match handle.publish(messages, key).await {
         Ok(published) => published,
@@ -226,6 +273,7 @@ async fn send(
     let reply = Published {
         ids,
         copies: published.copies,
+        await_handle: await_prefix.map(|prefix| format!("{prefix}{}", published.first)),
         next: Next {
             take: format!("/s/{stream}?group={{group}}"),
         },
@@ -420,6 +468,13 @@ fn travels(name: &str) -> bool {
 }
 
 fn kept(headers: &HeaderMap) -> Result<Vec<(String, String)>, Fail> {
+    if let Some(name) = headers
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .find(|name| name.starts_with("vd-"))
+    {
+        return Err(reserved(name));
+    }
     let kept = headers
         .iter()
         .filter(|(name, _)| travels(name.as_str()))
@@ -441,6 +496,13 @@ fn bad_name(name: &str) -> Fail {
     Fail::bad(
         format!("the header name {name:?} is not valid"),
         "use a header name of letters, digits and !#$%&'*+-.^_`|~, with text after ce- or x-msg-",
+    )
+}
+
+fn reserved(name: &str) -> Fail {
+    Fail::bad(
+        format!("the header name {name:?} is reserved"),
+        "the server sets the vd- headers; send your headers with a ce- or X-Msg- prefix",
     )
 }
 
@@ -496,6 +558,46 @@ fn idempotency(headers: &HeaderMap, scope: &str) -> Result<Option<Key>, Fail> {
         scope: scope.to_owned(),
         key: key.to_owned(),
     }))
+}
+
+struct Await {
+    notify: Option<String>,
+}
+
+async fn await_reply(options: &Options) -> Result<Option<Await>, Fail> {
+    let notify = match options.await_reply.as_deref() {
+        None => {
+            if options.notify.is_some() {
+                return Err(Fail::bad(
+                    "notify needs await=reply",
+                    "publish one message on /s/{stream}?await=reply&notify={url}",
+                ));
+            }
+            return Ok(None);
+        }
+        Some("reply") => options.notify.clone(),
+        Some(value) => {
+            return Err(Fail::bad(
+                format!("await={value} is not valid"),
+                "ask for an answer with await=reply",
+            ));
+        }
+    };
+    if let Some(url) = &notify {
+        if push::host_port(url).is_none() {
+            return Err(Fail::bad(
+                "notify is not an absolute http or https address with a host",
+                "give notify as an http or https address with a host, for example https://example.com/hook",
+            ));
+        }
+        if let Some(reason) = push::refused_url(url, None).await {
+            return Err(Fail::bad(
+                reason,
+                "choose an address that is not link-local, not unspecified and not the node itself",
+            ));
+        }
+    }
+    Ok(Some(Await { notify }))
 }
 
 fn timing(options: &Options, now: u64) -> Result<Timing, Fail> {

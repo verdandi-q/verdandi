@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::Request;
-use kit::{START_MS, boot, call, ids, read_until, refused, scratch, taken};
+use kit::{Reply, START_MS, boot, call, ids, read_until, refused, scratch, taken};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -548,5 +548,155 @@ async fn retry_the_first_lease_expiry_is_free_and_the_fifth_failure_goes_dead_by
         call(node.get("/s/s?group=g")).await.status,
         StatusCode::NO_CONTENT
     );
+    node.stop().await;
+}
+
+async fn awaited(node: &kit::Node, value: String) -> String {
+    let published = call(node.post("/s/s?await=reply", value)).await;
+    assert_eq!(published.status, StatusCode::CREATED, "{}", published.body);
+    published.body["await"]
+        .as_str()
+        .expect("a handle")
+        .to_owned()
+}
+
+fn answers_of(page: &Value) -> Vec<&Value> {
+    page["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter(|m| m["headers"]["vd-reply-to"].is_string())
+        .collect()
+}
+
+async fn settle_reply(node: &kit::Node, receipt: &str, ids: Vec<String>, reply: Value) -> Reply {
+    call(node.post(
+        &format!("/r/{receipt}"),
+        json!({"ack": ids, "reply": reply}).to_string(),
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn settle_with_reply_publishes_the_answer_and_acks_the_awaited_message() {
+    let (_dir, node) = boot().await;
+    let handle = awaited(&node, r#"{"order":1}"#.to_owned()).await;
+    let take = call(node.get("/s/s?group=g")).await;
+    let id = taken(&take)[0].clone();
+    let receipt = take.body["receipt"].as_str().expect("receipt");
+    let settled = settle_reply(&node, receipt, vec![id], json!({"ok": true})).await;
+    assert_eq!(settled.status, StatusCode::OK, "{}", settled.body);
+    let page = call(node.get("/s/s")).await;
+    let answers = answers_of(&page.body);
+    assert_eq!(answers.len(), 1, "{}", page.body);
+    assert_eq!(answers[0]["value"], json!({"ok": true}));
+    assert_eq!(answers[0]["headers"]["vd-reply-to"], handle.as_str());
+    let stats = call(node.get("/g/g")).await;
+    assert_eq!(stats.body["in_flight"], 0, "{}", stats.body);
+    assert_eq!(stats.body["pending"], 1, "{}", stats.body);
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn an_explicit_null_reply_publishes_null_instead_of_settling_plain() {
+    let (_dir, node) = boot().await;
+    let handle = awaited(&node, "1".to_owned()).await;
+    let take = call(node.get("/s/s?group=g")).await;
+    let id = taken(&take)[0].clone();
+    let receipt = take.body["receipt"].as_str().expect("receipt");
+    let settled = settle_reply(&node, receipt, vec![id], Value::Null).await;
+    assert_eq!(settled.status, StatusCode::OK, "{}", settled.body);
+    let page = call(node.get("/s/s")).await;
+    let answers = answers_of(&page.body);
+    assert_eq!(answers.len(), 1, "{}", page.body);
+    assert_eq!(answers[0]["value"], Value::Null);
+    assert_eq!(answers[0]["headers"]["vd-reply-to"], handle.as_str());
+    let stats = call(node.get("/g/g")).await;
+    assert_eq!(stats.body["in_flight"], 0, "{}", stats.body);
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn a_reply_to_a_message_without_vd_await_is_400_and_changes_nothing() {
+    let (_dir, node) = boot().await;
+    let published = ids(&call(node.post("/s/p", "1")).await);
+    let take = call(node.get("/s/p?group=g")).await;
+    let receipt = take.body["receipt"].as_str().expect("receipt");
+    let reply = settle_reply(&node, receipt, published, json!({"ok": true})).await;
+    refused(&reply, StatusCode::BAD_REQUEST);
+    let page = call(node.get("/s/p")).await;
+    assert!(answers_of(&page.body).is_empty(), "{}", page.body);
+    let stats = call(node.get("/g/g")).await;
+    assert_eq!(stats.body["in_flight"], 1, "{}", stats.body);
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn a_reply_with_two_ids_is_400_and_publishes_nothing() {
+    let (_dir, node) = boot().await;
+    awaited(&node, "1".to_owned()).await;
+    awaited(&node, "2".to_owned()).await;
+    let take = call(node.get("/s/s?group=g&limit=2")).await;
+    let published = taken(&take);
+    assert_eq!(published.len(), 2);
+    let receipt = take.body["receipt"].as_str().expect("receipt");
+    let reply = settle_reply(&node, receipt, published, json!({"ok": true})).await;
+    refused(&reply, StatusCode::BAD_REQUEST);
+    let page = call(node.get("/s/s")).await;
+    assert!(answers_of(&page.body).is_empty(), "{}", page.body);
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn an_answer_route_gives_404_for_a_bad_handle_or_a_missing_message() {
+    let (_dir, node) = boot().await;
+    for handle in [
+        "a_zz_000000000001-0000000000000001-0001",
+        "a_73_000000000001-0000000000000001-0001",
+    ] {
+        refused(
+            &call(node.get(&format!("/a/{handle}"))).await,
+            StatusCode::NOT_FOUND,
+        );
+    }
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn an_answer_wait_gives_204_then_200_once_the_reply_lands() {
+    let (_dir, node) = boot().await;
+    let handle = awaited(&node, r#"{"q":1}"#.to_owned()).await;
+    let first = call(node.get(&format!("/a/{handle}?wait=1"))).await;
+    assert_eq!(first.status, StatusCode::NO_CONTENT, "{}", first.body);
+    let link = first.headers["link"].to_str().expect("text");
+    assert_eq!(link, format!("</a/{handle}?wait=1>; rel=\"next\""));
+    let take = call(node.get("/s/s?group=g")).await;
+    let id = taken(&take)[0].clone();
+    let receipt = take.body["receipt"].as_str().expect("receipt");
+    let settled = settle_reply(&node, receipt, vec![id], json!("yes")).await;
+    assert_eq!(settled.status, StatusCode::OK, "{}", settled.body);
+    let second = call(node.get(&format!("/a/{handle}?wait=1"))).await;
+    assert_eq!(second.status, StatusCode::OK, "{}", second.body);
+    assert_eq!(second.body["answered"], true, "{}", second.body);
+    assert_eq!(second.body["message"]["value"], "yes", "{}", second.body);
+    assert_eq!(
+        second.body["message"]["headers"]["vd-reply-to"],
+        handle.as_str(),
+        "{}",
+        second.body
+    );
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn an_answer_wait_over_its_cap_or_not_a_number_gets_400() {
+    let (_dir, node) = boot().await;
+    let handle = awaited(&node, "1".to_owned()).await;
+    for wait in ["999", "soon"] {
+        refused(
+            &call(node.get(&format!("/a/{handle}?wait={wait}"))).await,
+            StatusCode::BAD_REQUEST,
+        );
+    }
     node.stop().await;
 }

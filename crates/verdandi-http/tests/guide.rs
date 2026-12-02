@@ -459,6 +459,7 @@ async fn openapi_is_version_3_and_lists_exactly_the_m1_paths_and_methods() {
         ("GET", "/readyz"),
         ("GET", "/s/{stream}"),
         ("POST", "/s/{stream}"),
+        ("GET", "/a/{handle}"),
         ("DELETE", "/s/{stream}"),
         ("POST", "/bulk"),
         ("POST", "/r/{receipt}"),
@@ -781,6 +782,12 @@ async fn guide_every_curl_line_gives_a_2xx_with_real_data() {
                 line = line.replace(&format!("ID{}", n + 1), id);
             }
         }
+        if line.contains("HANDLE") {
+            let published = call(node.post("/s/approvals?await=reply", r#"{"refund":1234}"#)).await;
+            assert_eq!(published.status, StatusCode::CREATED, "{}", published.body);
+            let handle = published.body["await"].as_str().expect("a handle");
+            line = line.replace("HANDLE", handle);
+        }
         let call = curl(&line);
         if line.contains("follow") {
             let mut request = Client::new().request(call.method.clone(), &call.url);
@@ -1034,6 +1041,26 @@ async fn openapi_publish_bodies_and_bulk_values_accept_any_json() {
     assert!(any_json(resolved(&doc, &content["schema"])), "{content}");
     let item = &doc["components"]["schemas"]["BulkItem"]["properties"]["value"];
     assert!(any_json(resolved(&doc, item)), "{item}");
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn openapi_names_the_await_parameter_of_the_publish_and_the_answer_route() {
+    let (_dir, node) = boot().await;
+    let doc = call(node.get("/openapi.json")).await.body;
+    let names = |path: &str, method: &str| -> Vec<String> {
+        doc["paths"][path][method]["parameters"]
+            .as_array()
+            .expect("parameters")
+            .iter()
+            .map(|p| p["name"].as_str().expect("a name").to_owned())
+            .collect()
+    };
+    let post = names("/s/{stream}", "post");
+    assert!(post.iter().any(|name| name == "await"), "{post:?}");
+    assert!(!post.iter().any(|name| name == "await_reply"), "{post:?}");
+    let answer = names("/a/{handle}", "get");
+    assert!(answer.iter().any(|name| name == "wait"), "{answer:?}");
     node.stop().await;
 }
 

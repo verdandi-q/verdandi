@@ -350,16 +350,27 @@ impl Core {
                     let due = failure
                         .map_or(0, |f| f.not_before)
                         .max(timing.delay_until.unwrap_or(0));
-                    if let Some(f) = filter {
-                        let attempt = mem
-                            .and_then(|m| m.delivered.get(&at))
-                            .map_or(0, |d| d.count)
-                            .max(failure.map_or(0, |f| f.count))
-                            + 1;
-                        let matched = match read(at, attempt) {
-                            Body::Failed => true,
-                            Body::Read(document) => f.matches(document.as_ref()),
-                            Body::Gone => false,
+                    let kind = if failure.is_some_and(|f| f.count >= MAX_FAILURES) {
+                        Found::Dead(Reason::Attempts)
+                    } else if timing.expire_at.is_some_and(|e| e <= now) {
+                        Found::Dead(Reason::Expired)
+                    } else if due > now {
+                        Found::Wait(due)
+                    } else {
+                        let matched = match filter {
+                            Some(f) => {
+                                let attempt = mem
+                                    .and_then(|m| m.delivered.get(&at))
+                                    .map_or(0, |d| d.count)
+                                    .max(failure.map_or(0, |f| f.count))
+                                    + 1;
+                                match read(at, attempt) {
+                                    Body::Failed => true,
+                                    Body::Read(document) => f.matches(document.as_ref()),
+                                    Body::Gone => false,
+                                }
+                            }
+                            None => true,
                         };
                         if !matched {
                             skips += 1;
@@ -370,17 +381,10 @@ impl Core {
                             }
                             continue;
                         }
-                    }
-                    let kind = if failure.is_some_and(|f| f.count >= MAX_FAILURES) {
-                        Found::Dead(Reason::Attempts)
-                    } else if timing.expire_at.is_some_and(|e| e <= now) {
-                        Found::Dead(Reason::Expired)
-                    } else if due > now {
-                        Found::Wait(due)
-                    } else if free == limit {
-                        left.push(stream.clone());
-                        continue 'streams;
-                    } else {
+                        if free == limit {
+                            left.push(stream.clone());
+                            continue 'streams;
+                        }
                         free += 1;
                         Found::Free
                     };
@@ -444,6 +448,17 @@ impl Core {
 
     pub fn config(&self, group: &str) -> Option<&Config> {
         self.state.groups.get(group)?.config.as_ref()
+    }
+
+    pub fn push_targets(&self) -> Vec<(String, Push)> {
+        self.state
+            .groups
+            .iter()
+            .filter_map(|(name, g)| {
+                let push = g.config.as_ref()?.push.clone()?;
+                Some((name.clone(), push))
+            })
+            .collect()
     }
 
     pub(crate) fn apply_config(
@@ -985,9 +1000,9 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lease::{Bury, Settle};
+    use crate::lease::{Bury, Nack, Settle};
     use crate::testkit::*;
-    use crate::{PROVISIONAL_MS, Timing};
+    use crate::{PROVISIONAL_MS, SECOND_MS, Timing};
 
     fn bury(core: &mut Core, receipt: u128, ids: &[MessageId], now: u64) {
         let settle = Settle {
@@ -2066,6 +2081,70 @@ mod tests {
     }
 
     #[test]
+    fn push_targets_lists_only_the_groups_with_a_push_target_sorted_by_name() {
+        let mut core = Core::new(INC);
+        take(&mut core, "g", "s", 1, 1, 2);
+        take(&mut core, "h", "s", 1, 2, 2);
+        take(&mut core, "k", "s", 1, 3, 2);
+        assert_eq!(core.push_targets(), Vec::new());
+        core.apply(
+            Record::Config {
+                group: "h".to_owned(),
+                counter: 1,
+                incarnation: INC,
+                filter: Some("stream = 's'".to_owned()),
+                push: None,
+            },
+            3,
+        );
+        core.apply(
+            Record::Config {
+                group: "k".to_owned(),
+                counter: 1,
+                incarnation: INC,
+                filter: None,
+                push: Some(Push {
+                    url: "https://k".to_owned(),
+                    token: Some("k-t".to_owned()),
+                }),
+            },
+            4,
+        );
+        core.apply(
+            Record::Config {
+                group: "g".to_owned(),
+                counter: 1,
+                incarnation: INC,
+                filter: Some("stream = 's'".to_owned()),
+                push: Some(Push {
+                    url: "https://g".to_owned(),
+                    token: None,
+                }),
+            },
+            5,
+        );
+        assert_eq!(
+            core.push_targets(),
+            [
+                (
+                    "g".to_owned(),
+                    Push {
+                        url: "https://g".to_owned(),
+                        token: None,
+                    }
+                ),
+                (
+                    "k".to_owned(),
+                    Push {
+                        url: "https://k".to_owned(),
+                        token: Some("k-t".to_owned()),
+                    }
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn a_filtered_take_acks_a_non_matching_message_and_hands_the_matching_one() {
         let mut core = Core::new(INC);
         publish(&mut core, "s", addr(1, 0), 1, 1);
@@ -2202,5 +2281,60 @@ mod tests {
             core.take_filtered(&request("g", "s", 10, 2), 4, Some(&filter), &mut gone);
         assert_eq!(outcome, TakeOutcome::NoWork { register: None });
         assert_eq!(acks_of(&actions), [addr(1, 0), addr(1, 1)]);
+    }
+
+    #[test]
+    fn a_filtered_take_dead_letters_a_message_at_its_fifth_failure_and_still_skips_a_healthy_one() {
+        let mut core = Core::new(INC);
+        publish(&mut core, "s", addr(1, 0), 1, 1);
+        let mut now = 10;
+        for receipt in 1..=5u128 {
+            let handed = take(&mut core, "g", "s", 10, receipt, now);
+            assert_eq!(handed.len(), 1, "failure {receipt}");
+            let nack = Settle {
+                nack: vec![Nack {
+                    id: handed[0].id,
+                    delay_ms: None,
+                    error: None,
+                }],
+                ..Settle::default()
+            };
+            let pending = core.settle(Receipt(receipt), &nack, now).unwrap();
+            sync(&mut core, pending, now);
+            now += SECOND_MS << (receipt - 1);
+        }
+        core.mem.get_mut("g").unwrap().holds.clear();
+        publish(&mut core, "s", addr(1, 1), now, 1);
+        let filter = Filter::parse("attempt < 3 and value.amount = 99").unwrap();
+        let mut read = |_: Address, attempt: u32| {
+            Body::Read(Box::new(object(&[(
+                "attempt",
+                Doc::Int(i64::from(attempt)),
+            )])))
+        };
+        let (outcome, actions) =
+            core.take_filtered(&request("g", "s", 10, 9), now, Some(&filter), &mut read);
+        assert_eq!(outcome, TakeOutcome::NoWork { register: None });
+        assert_eq!(
+            without_reads(actions),
+            [
+                Action::Dead(DeadCopy {
+                    group: "g".to_owned(),
+                    generation: core.generation("g").unwrap(),
+                    address: addr(1, 0),
+                    id: id(1, 0),
+                    stream: "s".to_owned(),
+                    dead_stream: "s.dead.g".to_owned(),
+                    reason: Reason::Attempts,
+                    error: None,
+                }),
+                Action::Write(Record::Ack {
+                    group: "g".to_owned(),
+                    generation: core.generation("g").unwrap(),
+                    address: addr(1, 1),
+                    stream: "s".to_owned(),
+                }),
+            ]
+        );
     }
 }

@@ -2408,6 +2408,7 @@ dependencies = [
  "tower-service",
  "tracing",
  "tracing-subscriber",
+ "url",
  "utoipa",
  "verdandi-core",
  "verdandi-net",

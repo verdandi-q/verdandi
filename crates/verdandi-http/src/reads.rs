@@ -21,7 +21,7 @@ use crate::groups::bound;
 use crate::route::{PARTIAL, Route};
 use crate::take::{Options, REPLY_MAX, View, gather, limit};
 
-type Item = (String, Box<RawValue>);
+pub(crate) type Item = (String, Box<RawValue>);
 
 #[derive(Serialize, ToSchema)]
 pub(crate) struct Page {
@@ -91,25 +91,11 @@ pub(crate) async fn read(
             )
         })?,
     };
-    let after = match from {
-        Bound::Excluded(id) => Some(id),
-        Bound::Included(id) => id
-            .ms()
-            .checked_sub(1)
-            .and_then(|ms| MessageId::new(ms, u64::MAX, u16::MAX)),
-        Bound::Unbounded => None,
-    };
+    let after = after(from);
     if !follow {
-        let (mut items, mut resume) = fetch(handle, &stream, from, limit).await?;
-        let mut missing = 0;
-        if let Some(route) = route.filter(|route| !route.hop) {
-            let path = match after {
-                Some(id) => format!("/s/{stream}?from={id}&limit={limit}"),
-                None => format!("/s/{stream}?limit={limit}"),
-            };
-            (items, missing) = route.merge(items, &path, limit).await;
-            resume = items.last().and_then(|(id, _)| id.parse().ok()).or(resume);
-        }
+        let (fetched, resume) = fetch(handle, &stream, from, limit).await?;
+        let (items, missing) = with_peers(route, fetched, &stream, after, limit).await;
+        let resume = items.last().and_then(|(id, _)| id.parse().ok()).or(resume);
         let next = match resume.or(after) {
             Some(from) => format!("/s/{stream}?from={from}&limit={limit}"),
             None => format!("/s/{stream}?limit={limit}"),
@@ -174,6 +160,48 @@ async fn fetch(
         .map(|(delivery, _)| delivery.handed.id)
         .or_else(|| found.last().map(|delivery| delivery.handed.id));
     Ok((items, resume))
+}
+
+fn after(from: Bound<MessageId>) -> Option<MessageId> {
+    match from {
+        Bound::Excluded(id) => Some(id),
+        Bound::Included(id) => id
+            .ms()
+            .checked_sub(1)
+            .and_then(|ms| MessageId::new(ms, u64::MAX, u16::MAX)),
+        Bound::Unbounded => None,
+    }
+}
+
+pub(crate) async fn merged(
+    handle: &Handle,
+    route: Option<&Route>,
+    stream: &str,
+    from: Bound<MessageId>,
+    limit: usize,
+) -> Result<Vec<Item>, Fail> {
+    let (items, _) = fetch(handle, stream, from, limit).await?;
+    let (items, _) = with_peers(route, items, stream, after(from), limit).await;
+    Ok(items)
+}
+
+async fn with_peers(
+    route: Option<&Route>,
+    items: Vec<Item>,
+    stream: &str,
+    after: Option<MessageId>,
+    limit: usize,
+) -> (Vec<Item>, usize) {
+    match route.filter(|route| !route.hop) {
+        Some(route) => {
+            let path = match after {
+                Some(id) => format!("/s/{stream}?from={id}&limit={limit}"),
+                None => format!("/s/{stream}?limit={limit}"),
+            };
+            route.merge(items, &path, limit).await
+        }
+        None => (items, 0),
+    }
 }
 
 fn item(delivery: &Delivery, raw: &RawValue) -> Result<Item, serde_json::Error> {

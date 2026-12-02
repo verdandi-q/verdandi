@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::backup::{self, Backup, ClusterRecord, Source};
+use crate::push_share::{PUBLISHED_MAX, PushShare, merge};
 use protobuf::Message;
 use raft::eraftpb::{ConfState, Entry, HardState, Snapshot};
 use serde::de::DeserializeOwned;
@@ -137,6 +138,7 @@ pub struct Runner {
     dir: PathBuf,
     seen: Arc<Mutex<Seen>>,
     auth: Arc<Mutex<AuthState>>,
+    push: Arc<Mutex<Option<Arc<PushShare>>>>,
     net: Net,
     task: JoinHandle<()>,
     ended: Arc<Notify>,
@@ -426,6 +428,7 @@ struct Driver {
     seen: Arc<Mutex<Seen>>,
     auth: Arc<Mutex<AuthState>>,
     auth_version: u64,
+    push: Arc<Mutex<Option<Arc<PushShare>>>>,
     waiters: Vec<Waiting>,
     origin_ms: u64,
     alive_base: u64,
@@ -664,6 +667,7 @@ impl Driver {
             seen: seen.clone(),
             auth,
             auth_version,
+            push: Arc::new(Mutex::new(None)),
             waiters: Vec::new(),
             origin_ms,
             alive_base,
@@ -744,11 +748,12 @@ impl Runner {
         driver.platform = rx;
         let ops = tx.clone();
         tokio::spawn(poll_metadata(metadata.to_owned(), tx));
-        let (me, seen, net, auth) = (
+        let (me, seen, net, auth, push) = (
             driver.me,
             driver.seen.clone(),
             driver.net.clone(),
             driver.auth.clone(),
+            driver.push.clone(),
         );
         let addr = driver.node.view.own().body.address.clone();
         let ended = Arc::new(Notify::new());
@@ -766,12 +771,17 @@ impl Runner {
             dir,
             seen,
             auth,
+            push,
             net,
             task,
             ended,
             ops,
             uploader: Mutex::new(None),
         })
+    }
+
+    pub fn attach_push(&self, share: Arc<PushShare>) {
+        *self.push.lock().unwrap() = Some(share);
     }
 
     pub fn backup(&self, backup: Backup, handle: Handle, dir: PathBuf) {
@@ -2260,6 +2270,21 @@ impl Driver {
         let sampled = node_sample(&mut self.node, &sense);
         if sampled.refused {
             return Err(too_new(sampled.committed, self.node.format_max));
+        }
+        let push = self.push.lock().unwrap().clone();
+        if let Some(share) = push {
+            let mine = share.mine(PUBLISHED_MAX);
+            let mut body = self.node.view.latest().clone();
+            body.push = mine.clone();
+            self.node.view.set_body(body, now, run);
+            let mut lists: Vec<&[(String, u32)]> = vec![&mine];
+            for (disk, entry) in self.node.view.live() {
+                if disk == self.me {
+                    continue;
+                }
+                lists.push(&entry.body.push);
+            }
+            share.set_cluster(merge(lists));
         }
         let next = sampled.committed + 1;
         let live: Vec<u64> = self.node.view.live().map(|(d, _)| d).collect();

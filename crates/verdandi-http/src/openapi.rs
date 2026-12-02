@@ -4,6 +4,7 @@ use axum::Json;
 use axum::extract::{Extension, State};
 use utoipa::OpenApi;
 
+use crate::answers;
 use crate::auth;
 use crate::error::{ErrorBody, Fail};
 use crate::{Cluster, Node, groups, publish, ready, root, settle, streams, take};
@@ -20,6 +21,7 @@ use crate::{Cluster, Node, groups, publish, ready, root, settle, streams, take};
     streams::delete,
     settle::settle,
     settle::ack_all,
+    answers::answer,
     groups::stats,
     groups::put,
     groups::patch,

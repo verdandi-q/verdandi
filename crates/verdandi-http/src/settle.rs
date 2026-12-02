@@ -1,5 +1,6 @@
 use axum::Json;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::rejection::PathRejection;
@@ -8,6 +9,7 @@ use axum::http::{HeaderMap, Method};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
+use serde_json::value::RawValue;
 use utoipa::ToSchema;
 use verdandi_core::ids::MessageId;
 use verdandi_core::lease::{Bury, Nack, Receipt, Settle, SettleError};
@@ -15,16 +17,18 @@ use verdandi_store::engine::{Error, SettleBy};
 
 use crate::error::{ErrorBody, Fail, full};
 use crate::publish::{list, read};
+use crate::push;
 use crate::route::Route;
 use crate::take::{LEASE_MAX_S, capped, seconds};
 use crate::{Cluster, Node, ready};
 
 const LOGGED_IDS: usize = 10;
+const NOTIFY_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Deserialize, ToSchema)]
 #[schema(as = SettleRequest)]
 #[serde(deny_unknown_fields)]
-struct Request {
+struct Request<'a> {
     #[serde(default, deserialize_with = "list")]
     ack: Vec<String>,
     #[serde(default, deserialize_with = "list")]
@@ -33,6 +37,16 @@ struct Request {
     dead: Vec<DeadRequest>,
     #[schema(minimum = 1, maximum = 43200)]
     extend: Option<u64>,
+    #[serde(default, borrow, deserialize_with = "present")]
+    #[schema(value_type = Option<Object>)]
+    reply: Option<Option<&'a RawValue>>,
+}
+
+fn present<'de, D>(deserializer: D) -> Result<Option<Option<&'de RawValue>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    <&RawValue>::deserialize(deserializer).map(|raw| Some(Some(raw)))
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -55,6 +69,7 @@ struct DeadRequest {
     post,
     path = "/r/{receipt}",
     summary = "Settle by id: ack, nack, dead, extend. An id not named stays leased.",
+    description = "With reply, the settled message must be one awaitable message, and the reply JSON is published on its stream as the answer.",
     params(("receipt" = String, Path, description = "The receipt of the take reply")),
     request_body = Request,
     responses(
@@ -122,18 +137,43 @@ pub async fn settle(
         extend_ms: extend.map(|s| s * 1000),
     };
     let (kinds, count, first) = describe(&settle);
-    match handle.settle(receipt, SettleBy::Ids(settle)).await {
-        Ok(()) => {
-            let ids = first
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            tracing::info!(%receipt, %kinds, count, %ids, "settle");
-            Ok(Json(json!({})).into_response())
+    let kinds = if request.reply.is_some() {
+        format!("{kinds},reply")
+    } else {
+        kinds
+    };
+    let ids = first
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    match request.reply {
+        Some(answer) => {
+            let body = answer.map_or_else(|| b"null".to_vec(), |raw| raw.get().as_bytes().to_vec());
+            let text = answer.map_or_else(|| "null".to_owned(), |raw| raw.get().to_owned());
+            match handle
+                .settle_reply(receipt, SettleBy::Ids(settle), body)
+                .await
+            {
+                Ok(notify) => {
+                    if let Some(url) = notify {
+                        tokio::spawn(deliver_notify(url, text));
+                    }
+                    tracing::info!(%receipt, %kinds, count, %ids, "settle");
+                    Ok(Json(json!({})).into_response())
+                }
+                Err(e @ Error::Refused(SettleError::Pressure)) => Err(full(handle, e).await),
+                Err(e) => Err(e.into()),
+            }
         }
-        Err(e @ Error::Refused(SettleError::Pressure)) => Err(full(handle, e).await),
-        Err(e) => Err(e.into()),
+        None => match handle.settle(receipt, SettleBy::Ids(settle)).await {
+            Ok(()) => {
+                tracing::info!(%receipt, %kinds, count, %ids, "settle");
+                Ok(Json(json!({})).into_response())
+            }
+            Err(e @ Error::Refused(SettleError::Pressure)) => Err(full(handle, e).await),
+            Err(e) => Err(e.into()),
+        },
     }
 }
 
@@ -209,4 +249,35 @@ fn id_of(text: &str) -> Result<MessageId, Fail> {
             "use the ids that the take reply gives",
         )
     })
+}
+
+async fn deliver_notify(url: String, body: String) {
+    if let Some(reason) = push::refused_url(&url, None).await {
+        tracing::warn!(%url, reason, "the notify target is refused");
+        return;
+    }
+    let client = match reqwest::Client::builder()
+        .timeout(NOTIFY_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::warn!(%url, %error, "the notify client did not start");
+            return;
+        }
+    };
+    match client
+        .post(&url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .send()
+        .await
+    {
+        Ok(response) if response.status().is_success() => {}
+        Ok(response) => {
+            tracing::warn!(%url, status = response.status().as_u16(), "the notify target refused the reply")
+        }
+        Err(error) => tracing::warn!(%url, %error, "the notify post failed"),
+    }
 }

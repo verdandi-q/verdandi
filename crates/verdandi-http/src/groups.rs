@@ -27,6 +27,8 @@ const FILTER_GRAMMAR: &str = r#"the filter grammar: comparisons such as value.to
 
 const PUSH_NEXT: &str = r#"give push as an absolute http or https address with a host, for example https://example.com/hook"#;
 
+const PUSH_REFUSED_NEXT: &str = r#"the address is not allowed: give push as an ordinary host, not the metadata service, a link-local or an unspecified address, for example https://example.com/hook"#;
+
 const TOKEN_NEXT: &str =
     r#"give push and token together: {"push": "https://example.com/hook", "token": "s3cret"}"#;
 
@@ -66,12 +68,17 @@ fn config_json(config: &Config) -> serde_json::Value {
     })
 }
 
-fn push_host(url: &str) -> Option<()> {
-    let (scheme, rest) = url.split_once("://")?;
-    matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https").then_some(())?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    (!host.is_empty()).then_some(())
+pub(crate) fn push_host(url: &str) -> Option<(String, u16)> {
+    let parsed = url::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = match parsed.host()? {
+        url::Host::Domain(domain) => domain.to_owned(),
+        url::Host::Ipv4(ip) => ip.to_string(),
+        url::Host::Ipv6(ip) => ip.to_string(),
+    };
+    Some((host, parsed.port_or_known_default()?))
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -230,12 +237,22 @@ pub async fn patch(
         Filter::parse(text).map_err(|e| Fail::bad(e.message(), FILTER_GRAMMAR))?;
     }
     if let Some(Some(url)) = &request.push {
-        push_host(url).ok_or_else(|| {
+        let (host, port) = push_host(url).ok_or_else(|| {
             Fail::bad(
                 "push is not an absolute http or https address with a host",
                 PUSH_NEXT,
             )
         })?;
+        let resolved = tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map(|mut addrs| addrs.any(|addr| verdandi_core::push::refused(addr.ip(), &[])))
+            .unwrap_or(false);
+        if resolved {
+            return Err(Fail::bad(
+                "push points at an address that is not allowed",
+                PUSH_REFUSED_NEXT,
+            ));
+        }
     }
     let filter = match &request.filter {
         Some(Some(text)) => Some(text.clone()),

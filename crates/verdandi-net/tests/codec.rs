@@ -44,6 +44,10 @@ fn all() -> Vec<Msg> {
         marks: set(&[4, 5]),
         zone: "z".into(),
         drained: true,
+        push: vec![
+            ("http://a.example/hook".to_owned(), 4),
+            ("http://b.example:8080/x".to_owned(), 32),
+        ],
         ..Body::default()
     };
     vec![
@@ -91,6 +95,47 @@ fn every_variant_round_trips() {
         let bytes = encode(&msg);
         let back = decode(&bytes).expect("decode");
         assert_eq!(format!("{msg:?}"), format!("{back:?}"));
+    }
+}
+
+#[test]
+fn push_entries_round_trip() {
+    for push in [
+        vec![],
+        vec![("http://a.example/hook".to_owned(), 4)],
+        vec![
+            ("http://b.example:8080/x".to_owned(), 32),
+            ("http://[::1]:9000/h".to_owned(), 7),
+            ("http://c.example/".to_owned(), 1),
+            ("http://d.example:443/y".to_owned(), 2),
+            ("http://e.example/z".to_owned(), 3),
+            ("http://f.example/".to_owned(), 5),
+            ("http://g.example/w".to_owned(), 6),
+            ("http://h.example:8080/v".to_owned(), 8),
+        ],
+    ] {
+        let expected = Body {
+            address: "10.0.0.1:9".into(),
+            push,
+            ..Body::default()
+        };
+        let msg = Msg::Gossip(vec![Update {
+            disk: 2,
+            head: head(),
+            body: Some(((8, 9), expected.clone())),
+        }]);
+        let bytes = encode(&msg);
+        let back = decode(&bytes).expect("decode");
+        let Msg::Gossip(updates) = back else {
+            panic!("not gossip");
+        };
+        let [update] = &updates[..] else {
+            panic!("not one update");
+        };
+        let Some((_, body)) = &update.body else {
+            panic!("no body");
+        };
+        assert_eq!(body, &expected);
     }
 }
 

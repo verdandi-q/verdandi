@@ -675,6 +675,47 @@ async fn patch_with_a_bad_filter_url_or_body_gets_400_and_a_missing_group_gets_4
 }
 
 #[tokio::test]
+async fn patch_refuses_a_push_target_that_points_at_a_refused_address() {
+    let (_dir, node) = boot().await;
+    put(&node, "g", r#"{"from":"-1d"}"#).await;
+    call(node.post("/s/s", "1")).await;
+    for url in [
+        "http://169.254.169.254/hook",
+        "http://[fe80::1]/hook",
+        "http://0.0.0.0/hook",
+    ] {
+        let reply = patch(&node, "g", &json!({"push": url}).to_string()).await;
+        refused(&reply, StatusCode::BAD_REQUEST);
+        let next = reply.body["next"].as_str().expect("next");
+        assert!(next.contains("not allowed"), "{url}: {next}");
+    }
+    let allowed = patch(&node, "g", r#"{"push":"http://10.0.0.5/hook"}"#).await;
+    assert_eq!(allowed.status, StatusCode::OK, "{}", allowed.body);
+    assert_eq!(allowed.body["push"], json!("http://10.0.0.5/hook"));
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn patch_refuses_a_push_url_where_a_backslash_hides_the_refused_host() {
+    let (_dir, node) = boot().await;
+    put(&node, "g", r#"{"from":"-1d"}"#).await;
+    call(node.post("/s/s", "1")).await;
+    for url in [
+        "http://169.254.169.254\\@example.com/",
+        "http://169.254.169.254\\@example.com:80/",
+    ] {
+        let reply = patch(&node, "g", &json!({"push": url}).to_string()).await;
+        refused(&reply, StatusCode::BAD_REQUEST);
+        let next = reply.body["next"].as_str().expect("next");
+        assert!(next.contains("not allowed"), "{url}: {next}");
+    }
+    let allowed = patch(&node, "g", r#"{"push":"http://10.0.0.5/hook"}"#).await;
+    assert_eq!(allowed.status, StatusCode::OK, "{}", allowed.body);
+    assert_eq!(allowed.body["push"], json!("http://10.0.0.5/hook"));
+    node.stop().await;
+}
+
+#[tokio::test]
 async fn patch_null_clears_the_filter_and_the_take_hands_the_rest() {
     let (_dir, node) = boot().await;
     put(&node, "g", r#"{"from":"-1d"}"#).await;

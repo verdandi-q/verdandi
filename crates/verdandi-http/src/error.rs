@@ -92,6 +92,14 @@ impl From<Error> for Fail {
                 text,
                 "take as the group to create it: GET /s/{stream}?group={group}",
             ),
+            Error::ReplyAmbiguous => Self::bad(
+                text,
+                "answer exactly one message: one ack id, or DELETE the receipt when the lease holds one",
+            ),
+            Error::ReplyWithoutAwait => Self::bad(
+                text,
+                "answer a message that was published with await=reply: POST /s/{stream}?await=reply",
+            ),
             Error::Unconfirmed => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 text,

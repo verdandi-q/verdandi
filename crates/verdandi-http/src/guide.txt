@@ -62,6 +62,20 @@ Each list holds at most 10000 items.
 extend: 1 to 43200 seconds. delay: 0 to 43200 seconds.
 A dead message goes to the stream orders.dead.billing.
 
+ANSWERS
+Answer an awaitable message. Publish the message with await=reply first:
+  curl -d '{"refund":1234}' "http://{host}/s/approvals?await=reply"
+The reply names the handle: {"ids":["..."],"await":"a_..."}.
+Settle that message with its answer. The answer is any JSON. The server
+publishes it on the stream with the header vd-reply-to set to the handle,
+and acks the message when the answer is durable: {"ack":["ID1"],"reply":{"ok":true}}.
+If the message came with notify={url}, the node POSTs the answer JSON there once.
+Read the answer after the handle:
+  curl "http://{host}/a/HANDLE?wait=10"
+wait: seconds to wait for the answer, 0 to 60, default 0.
+The reply is 200 {"answered":true,"message":{...}}.
+The reply is 204 when there is no answer yet. The Link header gives the next call.
+
 READ
 Read the history of one stream. A read leases nothing and creates no group.
   curl "http://{host}/s/orders?from=-1h&limit=100"
@@ -106,7 +120,8 @@ A grant is a permission and a stream pattern, such as Publish and orders*.
 The permissions are Publish, Read, Consume, Manage, Destroy, Users, Tokens, Nodes.
 A write that the token does not allow gets 403. A take that it does not
 allow gets the same 404 as a group that does not exist. A read that it
-does not allow gets 404. A stream that does not exist reads as an empty
+does not allow gets 404. The answer route GET /a/{handle} needs the Read
+permission on the stream of the handle. A stream that does not exist reads as an empty
 page.
 GET /whoami shows the caller, its roles and its effective grants.
 GET /s/_auth shows the users, roles and tokens of the cluster. Needs Users.

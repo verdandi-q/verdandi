@@ -1,0 +1,612 @@
+use std::collections::{BTreeMap, HashSet};
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::value::RawValue;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::Instant;
+use verdandi_core::group::Push;
+use verdandi_core::ids::MessageId;
+use verdandi_core::lease::{Bury, Nack, Receipt, Settle};
+use verdandi_store::engine::{Handle, SettleBy, Take, Taken};
+
+use crate::groups::push_host;
+use crate::take::gather;
+
+pub trait Share: Send + Sync {
+    fn publish(&self, url: &str, limit: u32);
+    fn cluster(&self, url: &str) -> Option<u32>;
+    fn forget(&self, _url: &str) {}
+}
+
+impl Share for () {
+    fn publish(&self, _url: &str, _limit: u32) {}
+    fn cluster(&self, _url: &str) -> Option<u32> {
+        None
+    }
+}
+
+const DISCOVERY: Duration = Duration::from_secs(5);
+const REFUSED_PAUSE: Duration = Duration::from_secs(5);
+const TAKE_PAUSE: Duration = Duration::from_secs(1);
+const IDLE: Duration = Duration::from_millis(500);
+const POST_TIMEOUT: Duration = Duration::from_secs(30);
+const LEASE_MS: u64 = 120_000;
+const BATCH: usize = 100;
+const BATCH_BYTES: usize = 1 << 20;
+const REPLY_BYTES: usize = 1 << 20;
+const ERROR_BYTES: usize = 200;
+const WARN_EVERY: Duration = Duration::from_secs(60);
+const GROW_AFTER: usize = 20;
+const CONCURRENCY_MAX: usize = 32;
+
+pub async fn run(handle: Handle, own: IpAddr, share: Arc<dyn Share>) {
+    let mut workers: BTreeMap<String, (Push, JoinHandle<()>)> = BTreeMap::new();
+    loop {
+        match handle.push_targets().await {
+            Ok(targets) => {
+                let wanted: BTreeMap<&str, &Push> = targets
+                    .iter()
+                    .map(|(group, target)| (group.as_str(), target))
+                    .collect();
+                workers.retain(|group, (target, task)| {
+                    let keep = wanted
+                        .get(group.as_str())
+                        .is_some_and(|kept| **kept == *target);
+                    if !keep {
+                        task.abort();
+                        share.forget(&target.url);
+                    }
+                    keep
+                });
+                for (group, target) in targets {
+                    if let Some((kept, task)) = workers.get(&group) {
+                        if *kept == target {
+                            continue;
+                        }
+                        task.abort();
+                        share.forget(&kept.url);
+                    }
+                    let task = tokio::spawn(worker(
+                        handle.clone(),
+                        group.clone(),
+                        target.clone(),
+                        own,
+                        share.clone(),
+                    ));
+                    workers.insert(group, (target, task));
+                }
+            }
+            Err(error) => tracing::warn!(%error, "push discovery failed"),
+        }
+        tokio::time::sleep(DISCOVERY).await;
+    }
+}
+
+async fn worker(handle: Handle, group: String, target: Push, own: IpAddr, share: Arc<dyn Share>) {
+    let client = loop {
+        match reqwest::Client::builder()
+            .timeout(POST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+        {
+            Ok(client) => break client,
+            Err(error) => {
+                tracing::warn!(%group, %error, "the push client did not start");
+                tokio::time::sleep(REFUSED_PAUSE).await;
+            }
+        }
+    };
+    let take = Take {
+        group: group.clone(),
+        selector: "*".to_owned(),
+        limit: BATCH,
+        lease_ms: LEASE_MS,
+        wait: false,
+    };
+    let mut concurrency = 1usize;
+    let mut streak = 0usize;
+    let mut in_flight: JoinSet<bool> = JoinSet::new();
+    let mut warned: Option<Instant> = None;
+    let mut published: Option<u32> = None;
+    let mut seen_any = false;
+    loop {
+        let cap = share
+            .cluster(&target.url)
+            .map_or(usize::MAX, |value| value as usize);
+        while in_flight.len() < concurrency.min(cap) {
+            if let Some(reason) = blocked(&target, own).await {
+                if warned.is_none_or(|at| at.elapsed() >= WARN_EVERY) {
+                    tracing::warn!(url = %target.url, %own, reason, "push delivery is blocked");
+                    warned = Some(Instant::now());
+                }
+                tokio::time::sleep(REFUSED_PAUSE).await;
+                break;
+            }
+            match handle.take(take.clone()).await {
+                Ok(Taken::Leased {
+                    receipt, messages, ..
+                }) => {
+                    let (read, release) = match gather(&handle, &messages, BATCH_BYTES).await {
+                        Ok(read) => read,
+                        Err(error) => {
+                            tracing::warn!(%group, ?error, "push could not read its batch");
+                            let ids = messages.iter().map(|d| d.handed.id).collect();
+                            if let Err(error) = handle.release(receipt, ids).await {
+                                tracing::warn!(%group, %error, "push release failed");
+                            }
+                            tokio::time::sleep(TAKE_PAUSE).await;
+                            break;
+                        }
+                    };
+                    if !release.is_empty()
+                        && let Err(error) = handle.release(receipt, release).await
+                    {
+                        tracing::warn!(%group, %error, "push release failed");
+                    }
+                    if read.is_empty() {
+                        continue;
+                    }
+                    let ids: Vec<MessageId> = read
+                        .iter()
+                        .map(|(delivery, _)| delivery.handed.id)
+                        .collect();
+                    let messages: Vec<Box<RawValue>> =
+                        read.into_iter().map(|(_, raw)| raw).collect();
+                    in_flight.spawn(deliver(
+                        handle.clone(),
+                        client.clone(),
+                        group.clone(),
+                        target.clone(),
+                        receipt,
+                        ids,
+                        messages,
+                    ));
+                }
+                Ok(Taken::Empty) => break,
+                Ok(Taken::Waiting { .. }) => {
+                    tracing::warn!(%group, "the push take waited, which it never asked for");
+                    break;
+                }
+                Err(error) => {
+                    tracing::warn!(%group, %error, "push take failed");
+                    tokio::time::sleep(TAKE_PAUSE).await;
+                    break;
+                }
+            }
+        }
+        let mut done = false;
+        match in_flight.join_next().await {
+            Some(Ok(delivered)) => {
+                seen_any |= delivered;
+                (concurrency, streak) = aimd(concurrency, streak, delivered);
+                done = true;
+            }
+            Some(Err(error)) => {
+                tracing::warn!(%group, %error, "push delivery task failed");
+                (concurrency, streak) = aimd(concurrency, streak, false);
+                done = true;
+            }
+            None => tokio::time::sleep(IDLE).await,
+        }
+        if done && let Some(want) = publish_decision(seen_any, concurrency, published) {
+            share.publish(&target.url, want);
+            published = Some(want);
+        }
+    }
+}
+
+fn publish_decision(seen_any: bool, concurrency: usize, published: Option<u32>) -> Option<u32> {
+    if !seen_any {
+        return None;
+    }
+    let want = concurrency as u32;
+    (published != Some(want)).then_some(want)
+}
+
+fn aimd(concurrency: usize, streak: usize, delivered: bool) -> (usize, usize) {
+    if !delivered {
+        return ((concurrency / 2).max(1), 0);
+    }
+    if streak + 1 == GROW_AFTER {
+        return ((concurrency + 1).min(CONCURRENCY_MAX), 0);
+    }
+    (concurrency, streak + 1)
+}
+
+async fn blocked(target: &Push, own: IpAddr) -> Option<&'static str> {
+    let Some((host, port)) = push_host(&target.url) else {
+        return Some("the push target has no http or https host");
+    };
+    if let Some(reason) = refused_url(&target.url, Some(own)).await {
+        return Some(reason);
+    }
+    tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .is_err()
+        .then_some("the push target does not resolve")
+}
+
+pub(crate) async fn refused_url(url: &str, own: Option<IpAddr>) -> Option<&'static str> {
+    let (host, port) = push_host(url)?;
+    let own: Vec<IpAddr> = own.into_iter().collect();
+    let mut addrs = tokio::net::lookup_host((host.as_str(), port)).await.ok()?;
+    addrs
+        .any(|socket| verdandi_core::push::refused(socket.ip(), &own))
+        .then_some("the push target resolves to a refused address")
+}
+
+pub(crate) fn host_port(url: &str) -> Option<(String, u16)> {
+    push_host(url)
+}
+
+async fn deliver(
+    handle: Handle,
+    client: reqwest::Client,
+    group: String,
+    target: Push,
+    receipt: Receipt,
+    ids: Vec<MessageId>,
+    messages: Vec<Box<RawValue>>,
+) -> bool {
+    match request_of(&client, &target, batch_body(&group, &messages))
+        .send()
+        .await
+    {
+        Ok(response) if response.status().is_success() => {
+            match capped_body(response, REPLY_BYTES).await {
+                Ok(reply) => {
+                    let settle = settle_from_reply(&reply, &ids);
+                    match handle.settle(receipt, SettleBy::Ids(settle)).await {
+                        Ok(()) => true,
+                        Err(error) => {
+                            tracing::warn!(%group, %error, "push settle failed, the lease expiry covers the batch");
+                            true
+                        }
+                    }
+                }
+                Err(error) => {
+                    nack_all(
+                        &handle,
+                        &group,
+                        receipt,
+                        &ids,
+                        format!("the push reply did not arrive: {error}"),
+                    )
+                    .await;
+                    false
+                }
+            }
+        }
+        Ok(response) => {
+            let status = response.status();
+            let detail = match capped_body(response, ERROR_BYTES).await {
+                Ok(bytes) => format!(": {}", clip(&String::from_utf8_lossy(&bytes), ERROR_BYTES)),
+                Err(_) => String::new(),
+            };
+            nack_all(
+                &handle,
+                &group,
+                receipt,
+                &ids,
+                format!("the push target gave {status}{detail}"),
+            )
+            .await;
+            false
+        }
+        Err(error) => {
+            nack_all(
+                &handle,
+                &group,
+                receipt,
+                &ids,
+                format!("the push target did not reply: {error}"),
+            )
+            .await;
+            false
+        }
+    }
+}
+
+fn request_of(client: &reqwest::Client, target: &Push, body: String) -> reqwest::RequestBuilder {
+    let mut request = client
+        .post(&target.url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(reqwest::header::USER_AGENT, "verdandi-push");
+    if let Some(token) = &target.token {
+        request = request.bearer_auth(token);
+    }
+    request.body(body)
+}
+
+fn batch_body(group: &str, messages: &[Box<RawValue>]) -> String {
+    let bytes = messages.iter().map(|m| m.get().len() + 1).sum::<usize>();
+    let mut body = String::with_capacity(bytes + group.len() + 24);
+    body.push_str("{\"group\":");
+    match serde_json::to_string(group) {
+        Ok(quoted) => body.push_str(&quoted),
+        Err(_) => body.push_str("\"\""),
+    }
+    body.push_str(",\"messages\":[");
+    for (at, message) in messages.iter().enumerate() {
+        if at > 0 {
+            body.push(',');
+        }
+        body.push_str(message.get());
+    }
+    body.push_str("]}");
+    body
+}
+
+fn settle_from_reply(body: &[u8], ids: &[MessageId]) -> Settle {
+    let ack_all = Settle {
+        ack: ids.to_vec(),
+        ..Settle::default()
+    };
+    let Ok(reply) = serde_json::from_slice::<Reply>(body) else {
+        return ack_all;
+    };
+    if reply.nack.is_empty() && reply.dead.is_empty() {
+        return ack_all;
+    }
+    let mut settled = HashSet::new();
+    let mut dead = Vec::new();
+    for text in &reply.dead {
+        if let Ok(id) = text.parse::<MessageId>()
+            && ids.contains(&id)
+            && settled.insert(id)
+        {
+            dead.push(Bury { id, error: None });
+        }
+    }
+    let mut nack = Vec::new();
+    for text in &reply.nack {
+        if let Ok(id) = text.parse::<MessageId>()
+            && ids.contains(&id)
+            && settled.insert(id)
+        {
+            nack.push(Nack {
+                id,
+                delay_ms: None,
+                error: None,
+            });
+        }
+    }
+    let ack = ids
+        .iter()
+        .filter(|id| !settled.contains(*id))
+        .copied()
+        .collect();
+    Settle {
+        ack,
+        nack,
+        dead,
+        extend_ms: None,
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Reply {
+    #[serde(default)]
+    nack: Vec<String>,
+    #[serde(default)]
+    dead: Vec<String>,
+}
+
+async fn nack_all(
+    handle: &Handle,
+    group: &str,
+    receipt: Receipt,
+    ids: &[MessageId],
+    error: String,
+) {
+    let settle = Settle {
+        nack: ids
+            .iter()
+            .map(|id| Nack {
+                id: *id,
+                delay_ms: None,
+                error: Some(error.clone()),
+            })
+            .collect(),
+        ..Settle::default()
+    };
+    if let Err(error) = handle.settle(receipt, SettleBy::Ids(settle)).await {
+        tracing::warn!(%group, %error, "push nack failed, the lease expiry covers the batch");
+    }
+}
+
+async fn capped_body(mut response: reqwest::Response, cap: usize) -> reqwest::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    while bytes.len() < cap
+        && let Some(chunk) = response.chunk().await?
+    {
+        let keep = (cap - bytes.len()).min(chunk.len());
+        bytes.extend_from_slice(&chunk[..keep]);
+    }
+    Ok(bytes)
+}
+
+fn clip(text: &str, cap: usize) -> &str {
+    if text.len() <= cap {
+        return text;
+    }
+    let mut end = cap;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids() -> Vec<MessageId> {
+        [
+            "000000000001-0000000000000001-0001",
+            "000000000001-0000000000000001-0002",
+            "000000000001-0000000000000001-0003",
+        ]
+        .iter()
+        .map(|id| id.parse().expect("an id"))
+        .collect()
+    }
+
+    #[test]
+    fn an_empty_empty_object_or_unparseable_reply_acks_every_id() {
+        let ids = ids();
+        for body in [
+            "".as_bytes(),
+            b"{}",
+            b"not json",
+            b"[1,2]",
+            br#"{"nack":5}"#,
+            br#"{"nack":["000000000001-0000000000000001-0002"],"dead":true}"#,
+        ] {
+            let settle = settle_from_reply(body, &ids);
+            assert_eq!(settle.ack, ids, "{}", String::from_utf8_lossy(body));
+            assert!(settle.nack.is_empty() && settle.dead.is_empty());
+        }
+    }
+
+    #[test]
+    fn named_ids_settle_that_way_and_the_rest_is_acked() {
+        let ids = ids();
+        let settle = settle_from_reply(
+            br#"{"nack":["000000000001-0000000000000001-0002"],"dead":["000000000001-0000000000000001-0003"]}"#,
+            &ids,
+        );
+        assert_eq!(settle.ack, vec![ids[0]]);
+        assert_eq!(
+            settle.nack,
+            vec![Nack {
+                id: ids[1],
+                delay_ms: None,
+                error: None
+            }]
+        );
+        assert_eq!(
+            settle.dead,
+            vec![Bury {
+                id: ids[2],
+                error: None
+            }]
+        );
+        assert!(settle.extend_ms.is_none());
+    }
+
+    #[test]
+    fn an_unknown_or_duplicate_or_foreign_id_is_ignored() {
+        let ids = ids();
+        let settle = settle_from_reply(
+            br#"{"nack":["000000000001-0000000000000001-0002","000000000001-0000000000000001-0002","000000000009-0000000000000009-0009","nope"]}"#,
+            &ids,
+        );
+        assert_eq!(settle.ack, vec![ids[0], ids[2]]);
+        assert_eq!(
+            settle.nack,
+            vec![Nack {
+                id: ids[1],
+                delay_ms: None,
+                error: None
+            }]
+        );
+        assert!(settle.dead.is_empty());
+        let settle = settle_from_reply(
+            br#"{"dead":["000000000001-0000000000000001-0003","000000000001-0000000000000001-0003"]}"#,
+            &ids,
+        );
+        assert_eq!(settle.ack, vec![ids[0], ids[1]]);
+        assert_eq!(
+            settle.dead,
+            vec![Bury {
+                id: ids[2],
+                error: None
+            }]
+        );
+    }
+
+    #[test]
+    fn twenty_successes_grow_one_and_a_failure_halves_with_floor_one() {
+        let mut limit = 1;
+        let mut streak = 0;
+        for _ in 0..19 {
+            (limit, streak) = aimd(limit, streak, true);
+        }
+        assert_eq!((limit, streak), (1, 19));
+        (limit, streak) = aimd(limit, streak, true);
+        assert_eq!((limit, streak), (2, 0));
+        (limit, streak) = aimd(8, 3, false);
+        assert_eq!((limit, streak), (4, 0));
+        (limit, streak) = aimd(1, 3, false);
+        assert_eq!((limit, streak), (1, 0));
+        let mut limit = 31;
+        let mut streak = 0;
+        for _ in 0..20 {
+            (limit, streak) = aimd(limit, streak, true);
+        }
+        assert_eq!((limit, streak), (32, 0));
+        for _ in 0..20 {
+            (limit, streak) = aimd(limit, streak, true);
+        }
+        assert_eq!((limit, streak), (32, 0));
+    }
+
+    #[test]
+    fn the_batch_body_splices_the_raw_messages_verbatim() {
+        let raws = vec![
+            serde_json::from_str::<Box<RawValue>>("{\"a\":1, \"b\":[2,3]}").expect("a raw"),
+            serde_json::from_str::<Box<RawValue>>("\"text\"").expect("a raw"),
+        ];
+        assert_eq!(
+            batch_body("g.push", &raws),
+            "{\"group\":\"g.push\",\"messages\":[{\"a\":1, \"b\":[2,3]},\"text\"]}"
+        );
+        assert_eq!(batch_body("g", &[]), "{\"group\":\"g\",\"messages\":[]}");
+    }
+
+    #[test]
+    fn the_request_carries_the_headers_and_the_bearer_only_with_a_token() {
+        let client = reqwest::Client::new();
+        for (token, bearer) in [(None, None), (Some("t".to_owned()), Some("Bearer t"))] {
+            let target = Push {
+                url: "http://h/x".to_owned(),
+                token,
+            };
+            let request = request_of(&client, &target, "{}".to_owned())
+                .build()
+                .expect("a request");
+            let header = |name| {
+                request
+                    .headers()
+                    .get(name)
+                    .map(|value| value.to_str().expect("a header value"))
+            };
+            assert_eq!(
+                header(reqwest::header::CONTENT_TYPE),
+                Some("application/json")
+            );
+            assert_eq!(header(reqwest::header::USER_AGENT), Some("verdandi-push"));
+            assert_eq!(header(reqwest::header::AUTHORIZATION), bearer);
+        }
+    }
+
+    #[test]
+    fn the_worker_publishes_its_limit_only_after_a_success_and_only_when_it_changes() {
+        assert_eq!(publish_decision(false, 1, None), None);
+        assert_eq!(publish_decision(true, 1, None), Some(1));
+        assert_eq!(publish_decision(true, 1, Some(1)), None);
+        assert_eq!(publish_decision(true, 2, Some(1)), Some(2));
+        assert_eq!(publish_decision(true, 1, Some(2)), Some(1));
+        assert_eq!(publish_decision(false, 1, Some(2)), None);
+    }
+
+    #[test]
+    fn the_unit_share_publishes_nothing_and_clusters_none() {
+        let share = &() as &dyn Share;
+        share.publish("x", 4);
+        assert_eq!(share.cluster("x"), None);
+    }
+}

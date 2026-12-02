@@ -494,6 +494,118 @@ async fn disk_full_429_names_the_holding_groups_and_the_streams_with_no_group() 
 }
 
 #[tokio::test]
+async fn await_reply_names_the_handle_and_the_message_carries_vd_await() {
+    let (_dir, node) = boot().await;
+    let reply = call(node.post("/s/approvals?await=reply", r#"{"refund":1234}"#)).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    let handle = reply.body["await"].as_str().expect("a handle").to_owned();
+    assert!(handle.starts_with("a_"), "{handle}");
+    assert_eq!(ids(&reply).len(), 1);
+    let take = call(node.get("/s/approvals?group=g")).await;
+    assert_eq!(taken(&take), ids(&reply));
+    let message = &take.body["messages"][0];
+    let stored = message["headers"]["vd-await"].as_str().expect("vd-await");
+    let id = message["id"].as_str().expect("an id");
+    assert_eq!(format!("{stored}{id}"), handle, "{stored} {id} {handle}");
+    let plain = call(node.post("/s/orders", "1")).await;
+    assert_eq!(plain.status, StatusCode::CREATED);
+    assert!(plain.body["await"].is_null(), "{}", plain.body);
+    let bulk = call(node.post("/bulk?await=reply", r#"[{"stream":"b","value":2}]"#)).await;
+    assert_eq!(bulk.status, StatusCode::CREATED, "{}", bulk.body);
+    let bulk_handle = bulk.body["await"].as_str().expect("a handle").to_owned();
+    assert!(bulk_handle.starts_with("a_"), "{bulk_handle}");
+    let taken_b = call(node.get("/s/b?group=g")).await;
+    let message = &taken_b.body["messages"][0];
+    let stored = message["headers"]["vd-await"].as_str().expect("vd-await");
+    let id = message["id"].as_str().expect("an id");
+    assert_eq!(format!("{stored}{id}"), bulk_handle);
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn await_reply_is_exactly_one_message_and_any_other_value_is_refused() {
+    let (_dir, node) = boot().await;
+    refused(
+        &call(node.post("/s/a?await=reply", "[1,2]")).await,
+        StatusCode::BAD_REQUEST,
+    );
+    refused(
+        &call(node.post("/s/a?await=maybe", "1")).await,
+        StatusCode::BAD_REQUEST,
+    );
+    let bad = call(node.post("/s/a?await=maybe", "1")).await;
+    assert!(
+        bad.body["next"]
+            .as_str()
+            .expect("next")
+            .contains("await=reply"),
+        "{}",
+        bad.body
+    );
+    refused(
+        &call(node.post(
+            "/bulk?await=reply",
+            r#"[{"stream":"a","value":1},{"stream":"b","value":2}]"#,
+        ))
+        .await,
+        StatusCode::BAD_REQUEST,
+    );
+    let none = call(node.get("/s/a?group=g")).await;
+    assert_eq!(none.status, StatusCode::NO_CONTENT);
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn a_vd_header_is_reserved_and_stores_nothing() {
+    let (_dir, node) = boot().await;
+    for name in ["vd-await", "vd-reply-to", "vd-notify"] {
+        let reply = call(node.post("/s/q", "1").header(name, "x")).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::BAD_REQUEST,
+            "{name}: {}",
+            reply.body
+        );
+        refused(&reply, StatusCode::BAD_REQUEST);
+    }
+    let item = r#"[{"stream":"q","value":1,"headers":{"vd-await":"x"}}]"#;
+    refused(
+        &call(node.post("/bulk", item)).await,
+        StatusCode::BAD_REQUEST,
+    );
+    let none = call(node.get("/s/q?group=g")).await;
+    assert_eq!(none.status, StatusCode::NO_CONTENT);
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn notify_needs_await_refuses_the_refused_addresses_and_stores_the_url() {
+    let (_dir, node) = boot().await;
+    refused(
+        &call(node.post("/s/a?notify=http://10.0.0.5/hook", "1")).await,
+        StatusCode::BAD_REQUEST,
+    );
+    refused(
+        &call(node.post("/s/a?await=reply&notify=http://169.254.169.254/hook", "1")).await,
+        StatusCode::BAD_REQUEST,
+    );
+    refused(
+        &call(node.post("/s/a?await=reply&notify=ftp://10.0.0.5/hook", "1")).await,
+        StatusCode::BAD_REQUEST,
+    );
+    let reply = call(node.post("/s/a?await=reply&notify=http://10.0.0.5/hook", "1")).await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    let take = call(node.get("/s/a?group=g")).await;
+    let message = &take.body["messages"][0];
+    assert_eq!(
+        message["headers"]["vd-notify"],
+        json!("http://10.0.0.5/hook")
+    );
+    assert!(message["headers"]["vd-await"].is_string(), "{}", message);
+    node.stop().await;
+}
+
+#[tokio::test]
 async fn ttl_message_is_not_delivered_after_expiry_and_is_dead_once_with_its_original_fields() {
     let (_dir, node) = boot().await;
     let first = call(node.get("/s/s?group=g")).await;

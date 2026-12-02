@@ -71,6 +71,7 @@ pub struct Body {
     pub remaining: u32,
     pub drained: bool,
     pub can_found: bool,
+    pub push: Vec<(String, u32)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

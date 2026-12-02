@@ -37,6 +37,7 @@ fn full_body(disk: u64, members: &[u64], holds: u64) -> Body {
         remaining: 0,
         drained: true,
         can_found: false,
+        push: vec![],
     }
 }
 
