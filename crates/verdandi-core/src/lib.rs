@@ -1,5 +1,6 @@
 pub mod answers;
 pub mod auth;
+pub mod bounds;
 pub mod cluster;
 pub mod filter;
 pub mod group;
@@ -13,6 +14,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::{Bound, RangeBounds};
 
+pub use bounds::{Bounds, Kind};
 pub use group::{Config, Push};
 use group::{GroupMem, GroupState};
 use ids::{Address, MessageId, SegmentId};

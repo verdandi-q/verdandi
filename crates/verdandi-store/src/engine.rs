@@ -22,6 +22,7 @@ use crate::block::{
     SEGMENT_BYTES, align, decode_bytes, encode_block,
 };
 use crate::compaction::{Compactor, Job, Keep, Output, Report, Scanned};
+use crate::fields::Fields;
 use crate::fs::{Fs, FsFile, FsStat};
 use crate::index::{self, Index, Location, ReadError, Run};
 use crate::log::{
@@ -48,6 +49,7 @@ const EMPTY_BODY: usize = 4;
 const EARLY_CAP: usize = 1024;
 const EARLY_MS: u64 = 10_000;
 const QUEUE_CAP: usize = 64 << 20;
+const FIELD_BYTES: u64 = 64 << 20;
 
 pub trait Clock: Send + Sync + 'static {
     fn now_ms(&self) -> u64;
@@ -720,6 +722,7 @@ pub struct Engine<F: Fs> {
     log: Option<Log>,
     rx: mpsc::Receiver<Command>,
     index: Index,
+    fields: Fields,
     last_id: (u64, u16),
     cursor: Option<Cursor>,
     queue: VecDeque<Pending>,
@@ -1050,7 +1053,7 @@ fn header_get<'a>(
     })
 }
 
-fn message_document(
+pub(crate) fn message_document(
     id: MessageId,
     stream: &str,
     attempt: u32,
@@ -1171,6 +1174,7 @@ impl<F: Fs + Clone> Engine<F> {
             log: Some(log),
             rx,
             index,
+            fields: Fields::default(),
             last_id: floor,
             cursor: None,
             queue: VecDeque::new(),
@@ -1896,6 +1900,7 @@ impl<F: Fs + Clone> Engine<F> {
             self.index.insert(start, run);
             actions.extend(self.core.apply(record, commit_ms));
         }
+        self.fields.remove_segment(segment);
         if !streams.is_empty() {
             self.applied.send_modify(|(n, changed)| {
                 *n += 1;
@@ -3186,6 +3191,10 @@ impl<F: Fs + Clone> Engine<F> {
             self.index.replace(segment, Arc::clone(&output.file), runs);
             self.owner.insert(segment, output.path.clone());
         }
+        for ((segment, stream), entry) in output.fields {
+            self.fields.insert(segment, stream, entry);
+        }
+        self.evict_fields(FIELD_BYTES as usize);
         self.written += output.written;
         let info = FileInfo {
             len: output.len,
@@ -3198,6 +3207,17 @@ impl<F: Fs + Clone> Engine<F> {
         };
         self.files.insert(output.path, info);
         self.changes += 1;
+    }
+
+    fn evict_fields(&mut self, limit: usize) {
+        let owner = &self.owner;
+        let files = &self.files;
+        self.fields.evict_to(limit, |segment| {
+            owner
+                .get(&segment)
+                .and_then(|path| files.get(path))
+                .map_or(0, |info| info.first_ms)
+        });
     }
 
     fn deleted(&mut self, path: &Path, lost: &[SegmentId]) {
@@ -3216,6 +3236,7 @@ impl<F: Fs + Clone> Engine<F> {
     fn drop_segment(&mut self, segment: SegmentId) {
         self.core.drop_segment(segment);
         self.damage.retain(|d| d.segment != segment);
+        self.fields.remove_segment(segment);
     }
 
     fn compaction_damage(
@@ -3511,6 +3532,7 @@ fn encode_at(
 mod tests {
     use super::*;
     use crate::fs::RealFs;
+    use verdandi_core::bounds::Kind;
 
     #[test]
     fn a_waiter_whose_request_has_gone_is_removed_at_the_next_tick() {
@@ -4066,5 +4088,218 @@ mod tests {
             Scalar::Text("application/json")
         );
         assert_eq!(doc.field(&["header", "X-Missing"]), Scalar::Null);
+    }
+
+    fn numbered(position: u32, n: i64) -> Message {
+        Message {
+            position,
+            id: MessageId::new(1_000, 9, position as u16).expect("id"),
+            timing: Timing::default(),
+            origin: None,
+            headers: Vec::new(),
+            value: serde_json::to_vec(&serde_json::json!({ "n": n })).expect("value"),
+        }
+    }
+
+    fn opened(dir: &Path) -> (tokio::runtime::Runtime, Engine<RealFs>) {
+        let rt = runtime();
+        let (engine, _handle) = rt
+            .block_on(Engine::open(
+                RealFs,
+                dir,
+                Arc::new(TestClock::new(1_000)),
+                Box::new(OsRandom),
+            ))
+            .expect("open");
+        (rt, engine)
+    }
+
+    #[test]
+    fn an_installed_output_adds_the_entry_to_the_field_index() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (_rt, mut engine) = opened(tmp.path());
+        let segment = SegmentId {
+            incarnation: 1,
+            seq: 7,
+        };
+        let stream = "s".to_owned();
+        let messages = [numbered(0, 5), numbered(1, 9)];
+        let entry = Fields::build(segment, &stream, &messages, 1);
+        let path = tmp.path().join("cmp-7.vdl");
+        let file: Arc<dyn FsFile> = Arc::new(RealFs.create(&path).expect("create"));
+        let run = Run {
+            stream: stream.clone(),
+            offset: PAGE,
+            len: 10,
+            count: 2,
+            crc: 0,
+            first_id: messages[0].id,
+            last_id: messages[1].id,
+        };
+        engine.index.add(segment, Arc::clone(&file));
+        engine.index.insert(
+            Address {
+                segment,
+                position: 0,
+            },
+            run,
+        );
+        let output = Output {
+            path: path.clone(),
+            file,
+            len: 100,
+            bodies: 20,
+            carried: 10,
+            written: 100,
+            first_ms: 900,
+            segments: vec![segment],
+            runs: vec![(
+                Address {
+                    segment,
+                    position: 0,
+                },
+                PAGE,
+            )],
+            fields: BTreeMap::from([((segment, stream), entry)]),
+        };
+        engine.installed(output);
+        let fields = engine.fields.get(segment, "s").expect("entry");
+        assert_eq!(fields.covered_to, 1);
+        assert_eq!(
+            fields.bound(&["value", "n"]),
+            verdandi_core::bounds::Bound::Scalar {
+                kind: Kind::Int,
+                min: Scalar::Int(5),
+                max: Scalar::Int(9)
+            }
+        );
+    }
+
+    #[test]
+    fn a_repair_into_a_segment_drops_its_field_entry() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (rt, mut engine) = opened(tmp.path());
+        let segment = SegmentId {
+            incarnation: 2,
+            seq: 3,
+        };
+        let stream = "s".to_owned();
+        engine.fields.insert(
+            segment,
+            stream.clone(),
+            Fields::build(segment, &stream, &[numbered(0, 1)], 0),
+        );
+        assert!(engine.fields.get(segment, "s").is_some());
+        let messages = [numbered(0, 1), numbered(1, 2)];
+        let (body, _) = records::encode(&[("s", &messages[..])], &[]);
+        let offset = PAGE;
+        let header = BlockHeader {
+            segment,
+            offset,
+            epoch: 0,
+            compaction_version: 0,
+            commit_ms: 1_000,
+        };
+        let bytes = encode_block(&header, &body);
+        let path = tmp.path().join(segment_file_name(segment));
+        let file: Arc<dyn FsFile> = Arc::new(RealFs.create(&path).expect("create"));
+        let (landed, task) = rt.block_on(async {
+            let first = bytes.clone();
+            let landed = tokio::task::spawn_blocking(move || -> (std::io::Result<()>, Vec<u8>) {
+                (Ok(()), first)
+            });
+            let task = tokio::task::spawn_blocking(move || -> (std::io::Result<()>, Vec<u8>) {
+                (Ok(()), bytes)
+            });
+            (landed.await, task)
+        });
+        let flight = Replicating {
+            segment,
+            offset,
+            path: path.clone(),
+            file,
+            task,
+        };
+        engine.replicated(flight, landed).expect("replicated");
+        assert!(
+            engine
+                .index
+                .locate(Address {
+                    segment,
+                    position: 0
+                })
+                .is_some()
+        );
+        assert!(engine.fields.get(segment, "s").is_none());
+    }
+
+    #[test]
+    fn deleting_a_segment_drops_its_field_entry() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (_rt, mut engine) = opened(tmp.path());
+        let segment = SegmentId {
+            incarnation: 1,
+            seq: 1,
+        };
+        engine.fields.insert(
+            segment,
+            "s".to_owned(),
+            Fields::build(segment, "s", &[numbered(0, 1)], 0),
+        );
+        assert!(engine.fields.get(segment, "s").is_some());
+        engine.drop_segment(segment);
+        assert!(engine.fields.get(segment, "s").is_none());
+    }
+
+    #[test]
+    fn an_eviction_with_a_tiny_limit_drops_the_oldest_segment_by_owner_first_ms() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (_rt, mut engine) = opened(tmp.path());
+        let old = SegmentId {
+            incarnation: 1,
+            seq: 1,
+        };
+        let new = SegmentId {
+            incarnation: 1,
+            seq: 2,
+        };
+        for (segment, ms) in [(old, 100u64), (new, 200)] {
+            let path = tmp.path().join(format!("cmp-{ms:016x}.vdl"));
+            engine.files.insert(
+                path.clone(),
+                FileInfo {
+                    len: 0,
+                    bodies: 0,
+                    carried: 0,
+                    first_ms: ms,
+                    controls: false,
+                    sealed: true,
+                    segments: BTreeSet::new(),
+                },
+            );
+            engine.owner.insert(segment, path);
+        }
+        engine.fields.insert(
+            old,
+            "s".to_owned(),
+            Fields::build(old, "s", &[numbered(0, 1)], 0),
+        );
+        let limit = engine.fields.len_bytes();
+        engine.fields.insert(
+            new,
+            "s".to_owned(),
+            Fields::build(new, "s", &[numbered(0, 1)], 0),
+        );
+        engine.evict_fields(limit);
+        assert!(engine.fields.get(old, "s").is_none());
+        assert!(engine.fields.get(new, "s").is_some());
     }
 }

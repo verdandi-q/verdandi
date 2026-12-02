@@ -12,9 +12,10 @@ use verdandi_core::ids::{Address, SegmentId};
 use crate::block::{
     BLOCK_HEADER_LEN, BlockHeader, FILE_HEADER_LEN, FileHeader, FileKind, encode_block,
 };
+use crate::fields::{Fields, StreamFields};
 use crate::fs::{Fs, FsFile};
 use crate::log::{fits, next_offset};
-use crate::records::{self, Control, RunEntry};
+use crate::records::{self, Control, Message, RunEntry};
 use crate::recovery::{Expect, expect_for, temp_name, walk};
 
 pub const COMPACT_FREE: u64 = 192 << 20;
@@ -53,6 +54,7 @@ pub(crate) struct Output {
     pub(crate) first_ms: u64,
     pub(crate) segments: Vec<SegmentId>,
     pub(crate) runs: Vec<(Address, u64)>,
+    pub(crate) fields: BTreeMap<(SegmentId, String), StreamFields>,
 }
 
 pub(crate) enum Report {
@@ -119,6 +121,7 @@ impl Compactor {
 
 type Moves = Vec<(Address, u64)>;
 type Copies = Vec<(SegmentId, Vec<Moved>)>;
+type Groups = BTreeMap<(SegmentId, String), Option<(Vec<Message>, u32)>>;
 
 struct Moved {
     header: BlockHeader,
@@ -155,6 +158,47 @@ fn full(e: &io::Error) -> bool {
         e.kind(),
         io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
     )
+}
+
+fn fields_of(segments: &[(SegmentId, Vec<Moved>)]) -> BTreeMap<(SegmentId, String), StreamFields> {
+    let mut groups: Groups = BTreeMap::new();
+    for (segment, copies) in segments {
+        for copy in copies {
+            let Ok(body) = records::decode(&copy.body) else {
+                for entry in &copy.entries {
+                    groups.insert((*segment, entry.stream.clone()), None);
+                }
+                continue;
+            };
+            for ((entry, bytes), position) in body.runs.iter().zip(&copy.positions) {
+                let key = (*segment, entry.stream.clone());
+                let Ok(messages) = records::decode_run(bytes, entry.count) else {
+                    groups.insert(key, None);
+                    continue;
+                };
+                match groups.get_mut(&key) {
+                    Some(Some(group)) => {
+                        group.0.extend(messages);
+                        group.1 = group.1.max(*position);
+                    }
+                    Some(None) => {}
+                    None => {
+                        groups.insert(key, Some((messages, *position)));
+                    }
+                }
+            }
+        }
+    }
+    groups
+        .into_iter()
+        .filter_map(|((segment, stream), group)| {
+            let (messages, covered_to) = group?;
+            Some((
+                (segment, stream.clone()),
+                Fields::build(segment, &stream, &messages, covered_to),
+            ))
+        })
+        .collect()
 }
 
 struct Pass<F: Fs> {
@@ -376,6 +420,7 @@ impl<F: Fs> Pass<F> {
         self.fs.rename(&temp, &path).map_err(|_| Stop::Failed)?;
         self.fs.sync_dir(&self.dir).map_err(|_| Stop::Failed)?;
         let (file, len, runs) = written;
+        let fields = fields_of(&segments);
         let copies = segments.iter().flat_map(|(_, copies)| copies);
         let bodies: u64 = copies.clone().map(|c| c.body.len() as u64).sum();
         let blocks = copies.clone().count() as u64;
@@ -398,6 +443,7 @@ impl<F: Fs> Pass<F> {
                 .unwrap_or(0),
             segments: ids,
             runs,
+            fields,
         }))?;
         Ok(true)
     }
@@ -456,7 +502,99 @@ mod tests {
     use crate::records::Message;
     use crate::recovery::recover;
     use verdandi_core::Timing;
+    use verdandi_core::bounds::{Bound, Kind};
+    use verdandi_core::filter::Scalar;
     use verdandi_core::ids::MessageId;
+
+    fn fixture() -> (tokio::runtime::Runtime, tempfile::TempDir) {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        (rt, tmp)
+    }
+
+    fn numbered(position: u32, n: i64) -> Message {
+        Message {
+            position,
+            id: MessageId::new(1_000, 1, position as u16).expect("id"),
+            timing: Timing::default(),
+            origin: None,
+            headers: Vec::new(),
+            value: serde_json::to_vec(&serde_json::json!({ "n": n })).expect("value"),
+        }
+    }
+
+    type Block<'a> = (Vec<(&'a str, Vec<Message>)>, Vec<bool>);
+
+    fn run_pass(
+        rt: &tokio::runtime::Runtime,
+        dir: &Path,
+        blocks: &[Block<'_>],
+    ) -> (Output, SegmentId) {
+        let log = Log::start(
+            RealFs,
+            1,
+            recover(&RealFs, dir, |_, _, _| {}).expect("recover"),
+        );
+        for (runs, _) in blocks {
+            let refs: Vec<(&str, &[Message])> = runs.iter().map(|(s, m)| (*s, &m[..])).collect();
+            let (body, _) = records::encode(&refs, &[]);
+            rt.block_on(log.append(1_000, body, 0))
+                .expect("reply")
+                .expect("append");
+        }
+        rt.block_on(log.close());
+        let mut segments = BTreeSet::new();
+        let mut segment = None;
+        recover(&RealFs, dir, |_, header, _| {
+            segment = Some(header.segment);
+            segments.insert(header.segment);
+        })
+        .expect("recover");
+        let files: Vec<String> = std::fs::read_dir(dir)
+            .expect("list")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        let [name] = files.as_slice() else {
+            panic!("one segment file: {files:?}");
+        };
+        let mut compactor =
+            Compactor::start(RealFs, dir.to_path_buf(), Arc::default()).expect("compactor");
+        assert!(compactor.send(Job {
+            inputs: vec![Input {
+                path: dir.join(name),
+                segments,
+                pinned: BTreeSet::new(),
+                recheck: false,
+            }],
+        }));
+        let mut written = None;
+        loop {
+            match rt.block_on(compactor.reports.recv()) {
+                Some(Report::Ask(scanned, reply)) => {
+                    let keeps = scanned
+                        .into_iter()
+                        .zip(blocks)
+                        .map(|(s, (_, mask))| Keep {
+                            runs: mask.clone(),
+                            controls: s.controls,
+                        })
+                        .collect();
+                    reply.send(keeps).ok();
+                }
+                Some(Report::Output(output)) => written = Some(output),
+                Some(Report::Deleted(..)) => {}
+                Some(Report::Done) => break,
+                _ => panic!("an unexpected report"),
+            }
+        }
+        rt.block_on(compactor.close());
+        (written.expect("output"), segment.expect("segment"))
+    }
 
     #[test]
     fn a_recheck_input_whose_runs_are_all_kept_at_ask_time_writes_no_file() {
@@ -531,5 +669,78 @@ mod tests {
         }
         rt.block_on(compactor.close());
         assert_eq!(files(), before);
+    }
+
+    #[test]
+    fn a_pass_builds_an_entry_whose_bounds_match_the_kept_messages_and_the_highest_kept_run_start()
+    {
+        let (rt, tmp) = fixture();
+        let runs = vec![
+            ("s", vec![numbered(0, 5), numbered(1, 9)]),
+            ("s", vec![numbered(10, 5), numbered(11, 15)]),
+        ];
+        let (output, segment) = run_pass(&rt, tmp.path(), &[(runs, vec![true, true])]);
+        assert_eq!(output.fields.len(), 1);
+        let entry = output
+            .fields
+            .get(&(segment, "s".to_owned()))
+            .expect("entry");
+        assert_eq!(entry.covered_to, 10);
+        assert_eq!(
+            entry.bound(&["value", "n"]),
+            Bound::Scalar {
+                kind: Kind::Int,
+                min: Scalar::Int(5),
+                max: Scalar::Int(15)
+            }
+        );
+    }
+
+    #[test]
+    fn a_stream_kept_across_two_blocks_of_one_segment_yields_one_merged_entry() {
+        let (rt, tmp) = fixture();
+        let first = vec![("s", vec![numbered(0, 5), numbered(1, 9)])];
+        let second = vec![("s", vec![numbered(2, 7), numbered(3, 15)])];
+        let (output, segment) = run_pass(
+            &rt,
+            tmp.path(),
+            &[(first, vec![true]), (second, vec![true])],
+        );
+        assert_eq!(output.fields.len(), 1);
+        let entry = output
+            .fields
+            .get(&(segment, "s".to_owned()))
+            .expect("entry");
+        assert_eq!(entry.covered_to, 2);
+        assert_eq!(
+            entry.bound(&["value", "n"]),
+            Bound::Scalar {
+                kind: Kind::Int,
+                min: Scalar::Int(5),
+                max: Scalar::Int(15)
+            }
+        );
+    }
+
+    #[test]
+    fn a_pass_that_keeps_no_runs_for_a_stream_leaves_no_entry_for_it() {
+        let (rt, tmp) = fixture();
+        let runs = vec![("s", vec![numbered(0, 1)]), ("t", vec![numbered(2, 3)])];
+        let (output, segment) = run_pass(&rt, tmp.path(), &[(runs, vec![false, true])]);
+        assert_eq!(output.fields.len(), 1);
+        assert!(!output.fields.contains_key(&(segment, "s".to_owned())));
+        let entry = output
+            .fields
+            .get(&(segment, "t".to_owned()))
+            .expect("entry");
+        assert_eq!(entry.covered_to, 2);
+        assert_eq!(
+            entry.bound(&["value", "n"]),
+            Bound::Scalar {
+                kind: Kind::Int,
+                min: Scalar::Int(3),
+                max: Scalar::Int(3)
+            }
+        );
     }
 }

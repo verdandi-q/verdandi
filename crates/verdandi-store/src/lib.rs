@@ -1,6 +1,7 @@
 pub mod block;
 pub mod compaction;
 pub mod engine;
+pub mod fields;
 pub mod fs;
 pub mod index;
 pub mod log;
