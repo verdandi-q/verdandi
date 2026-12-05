@@ -43,7 +43,7 @@ pub(crate) fn expect_for(name: &str) -> Option<Expect> {
     cmp_epoch(name).map(|_| Expect::Any)
 }
 
-fn cmp_epoch(name: &str) -> Option<u64> {
+pub(crate) fn cmp_epoch(name: &str) -> Option<u64> {
     let epoch = name.strip_prefix("cmp-")?.strip_suffix(".vdl")?;
     u64::from_str_radix(epoch, 16)
         .ok()

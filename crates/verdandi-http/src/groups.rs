@@ -1,12 +1,13 @@
 use std::ops::Bound;
 
+use async_graphql::SimpleObject;
 use axum::Json;
 use axum::body::Body;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use utoipa::ToSchema;
 use verdandi_core::filter::Filter;
@@ -17,7 +18,7 @@ use verdandi_core::names;
 use crate::error::{ErrorBody, Fail, NAMES};
 use crate::publish::{read, time_ms};
 use crate::{Node, ready};
-use verdandi_store::engine::DRAIN_S;
+use verdandi_store::engine::{DRAIN_S, Handle};
 
 const PUT_BODY: &str = r#"send {"from": time, "-7d", "now" or a message id} to replay, or {"redrive": "dead"} to deliver dead letters again"#;
 
@@ -107,6 +108,51 @@ fn name(path: Result<Path<String>, PathRejection>) -> Result<String, Fail> {
     Ok(group)
 }
 
+#[derive(Serialize, SimpleObject)]
+pub(crate) struct Progress {
+    pending: u64,
+    in_flight: u64,
+    dead: u64,
+    oldest_age_s: f64,
+    drain_rate: f64,
+    desired_consumers: u64,
+    provisional: bool,
+    #[serde(rename = "where")]
+    #[graphql(name = "where")]
+    filter: Option<String>,
+    push: Option<String>,
+    token: bool,
+}
+
+pub(crate) async fn progress(handle: &Handle, group: String) -> Result<Progress, Fail> {
+    let stats = handle
+        .group_stats(group.clone())
+        .await?
+        .ok_or_else(|| no_group(&group))?;
+    let config = handle.config(group).await?.unwrap_or(Config {
+        filter: None,
+        push: None,
+    });
+    let oldest_age_s = stats
+        .oldest_ms
+        .map_or(0.0, |ms| handle.now_ms().saturating_sub(ms) as f64 / 1000.0);
+    Ok(Progress {
+        pending: stats.pending,
+        in_flight: stats.in_flight,
+        dead: stats.dead,
+        oldest_age_s,
+        drain_rate: drain_rate(&stats),
+        desired_consumers: desired_consumers(&stats),
+        provisional: stats.provisional,
+        filter: config.filter,
+        push: config.push.as_ref().map(|push| push.url.clone()),
+        token: config
+            .push
+            .as_ref()
+            .is_some_and(|push| push.token.is_some()),
+    })
+}
+
 #[utoipa::path(
     get,
     path = "/g/{group}",
@@ -126,30 +172,7 @@ pub async fn stats(
 ) -> Result<Response, Fail> {
     let handle = ready(&node)?;
     let group = name(path)?;
-    let stats = handle
-        .group_stats(group.clone())
-        .await?
-        .ok_or_else(|| no_group(&group))?;
-    let config = handle.config(group.clone()).await?.unwrap_or(Config {
-        filter: None,
-        push: None,
-    });
-    let oldest_age_s = stats
-        .oldest_ms
-        .map_or(0.0, |ms| handle.now_ms().saturating_sub(ms) as f64 / 1000.0);
-    Ok(Json(json!({
-        "pending": stats.pending,
-        "in_flight": stats.in_flight,
-        "dead": stats.dead,
-        "oldest_age_s": oldest_age_s,
-        "drain_rate": drain_rate(&stats),
-        "desired_consumers": desired_consumers(&stats),
-        "provisional": stats.provisional,
-        "where": config.filter,
-        "push": config.push.as_ref().map(|push| push.url.clone()),
-        "token": config.push.as_ref().is_some_and(|push| push.token.is_some()),
-    }))
-    .into_response())
+    Ok(Json(progress(handle, group).await?).into_response())
 }
 
 #[utoipa::path(

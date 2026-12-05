@@ -5,10 +5,15 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+duckdb = ["verdandi-query/duckdb"]
+
 [dependencies]
 verdandi-core = { path = "../verdandi-core" }
 verdandi-net = { path = "../verdandi-net" }
+verdandi-query = { path = "../verdandi-query" }
 verdandi-store = { path = "../verdandi-store" }
+async-graphql = { version = "7.2.1", default-features = false, features = ["playground"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "json", "query", "tokio"] }
 base64 = "0.22.1"
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }

@@ -39,6 +39,14 @@ impl Fail {
     pub(crate) fn status(&self) -> StatusCode {
         self.status
     }
+
+    pub(crate) fn message(&self) -> &str {
+        &self.error
+    }
+
+    pub(crate) fn next(&self) -> &str {
+        &self.next
+    }
 }
 
 impl IntoResponse for Fail {

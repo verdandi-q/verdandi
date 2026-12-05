@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use kit::{Node, START_MS, call, refused, scratch, start_cluster, taken};
+use kit::{Node, START_MS, call, ids, refused, scratch, start_cluster, taken};
 use reqwest::{Method, StatusCode};
 use serde_json::json;
 use tempfile::TempDir;
@@ -940,5 +940,53 @@ async fn a_users_scoped_token_cannot_change_users_or_roles_but_still_reads_them(
     )
     .await;
     assert_eq!(admin_role.status, StatusCode::OK, "{}", admin_role.body);
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn a_q_search_without_a_token_is_401() {
+    let (_dir, node) = boot(state(vec![], vec![], vec![]), true).await;
+    refused(
+        &call(node.request(Method::GET, "/q?stream=orders", None)).await,
+        StatusCode::UNAUTHORIZED,
+    );
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn a_token_searches_only_the_streams_it_may_read() {
+    let secret = b"0123456789abcdef01234567";
+    let (token, record) = token("a1b2c3d4e5f60708", secret, "alice", vec![]);
+    let state = state(
+        vec![user("alice", &["reader"])],
+        vec![role("reader", vec![grant(Permission::Read, "orders*")])],
+        vec![record],
+    );
+    let (_dir, node) = boot(state, true).await;
+    let admin = auth::admin_token(KEY);
+    let order = ids(&call(
+        node.request(Method::POST, "/s/orders.a", Some(&admin))
+            .body(r#"{"a":1}"#),
+    )
+    .await);
+    let hidden = ids(&call(
+        node.request(Method::POST, "/s/secret", Some(&admin))
+            .body(r#"{"b":2}"#),
+    )
+    .await);
+    let own = call(node.request(Method::GET, "/q?stream=orders.a", Some(&token))).await;
+    assert_eq!(own.status, StatusCode::OK, "{}", own.body);
+    assert_eq!(taken(&own), order, "{}", own.body);
+    let all = call(node.request(Method::GET, "/q?stream=*", Some(&token))).await;
+    assert_eq!(all.status, StatusCode::OK, "{}", all.body);
+    assert_eq!(taken(&all), order, "{}", all.body);
+    assert!(!taken(&all).contains(&hidden[0]), "{}", all.body);
+    refused(
+        &call(node.request(Method::GET, "/q?stream=secret", Some(&token))).await,
+        StatusCode::NOT_FOUND,
+    );
+    let admin_secret = call(node.request(Method::GET, "/q?stream=secret", Some(&admin))).await;
+    assert_eq!(admin_secret.status, StatusCode::OK, "{}", admin_secret.body);
+    assert_eq!(taken(&admin_secret), hidden, "{}", admin_secret.body);
     node.stop().await;
 }

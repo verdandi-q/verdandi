@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -12,7 +13,7 @@ use tokio::task::JoinHandle;
 use tracing::Level;
 use tracing::subscriber::DefaultGuard;
 use tracing_subscriber::fmt::MakeWriter;
-use verdandi_http::Cluster;
+use verdandi_http::{Cluster, Peers};
 use verdandi_store::engine::{Engine, Error, Handle, OsRandom, Random, TestClock};
 use verdandi_store::fs::{Fs, RealFs};
 
@@ -23,6 +24,7 @@ pub struct Node {
     pub clock: TestClock,
     pub handle: Handle,
     http: Client,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
     server: JoinHandle<std::io::Result<()>>,
     engine: JoinHandle<Result<(), Error>>,
 }
@@ -60,15 +62,42 @@ pub async fn start_as<F: Fs + Clone>(
     clock: &TestClock,
     random: Box<dyn Random>,
 ) -> Node {
-    start_full(fs, dir, clock, random, None).await
+    let (listener, url) = listen().await;
+    start_open(fs, listener, url, dir, clock, random, None).await
 }
 
 pub async fn start_cluster(dir: &Path, clock: &TestClock, cluster: Option<Arc<Cluster>>) -> Node {
-    start_full(RealFs, dir, clock, Box::new(OsRandom), cluster).await
+    start_full(dir, clock, cluster).await
 }
 
-async fn start_full<F: Fs + Clone>(
+async fn start_full(dir: &Path, clock: &TestClock, cluster: Option<Arc<Cluster>>) -> Node {
+    let (listener, url) = listen().await;
+    start_on_listener(listener, url, dir, clock, cluster).await
+}
+
+async fn start_on_listener(
+    listener: TcpListener,
+    url: String,
+    dir: &Path,
+    clock: &TestClock,
+    cluster: Option<Arc<Cluster>>,
+) -> Node {
+    start_open(
+        RealFs,
+        listener,
+        url,
+        dir,
+        clock,
+        Box::new(OsRandom),
+        cluster,
+    )
+    .await
+}
+
+async fn start_open<F: Fs + Clone>(
     fs: F,
+    listener: TcpListener,
+    url: String,
     dir: &Path,
     clock: &TestClock,
     random: Box<dyn Random>,
@@ -79,21 +108,180 @@ async fn start_full<F: Fs + Clone>(
         .expect("open");
     let engine = tokio::spawn(engine.run());
     let probe = handle.clone();
-    let (listener, url) = listen().await;
+    let (stop, stopped) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(verdandi_http::serve_with(
         listener,
         Arc::new(OnceLock::from(handle)),
         cluster,
-        std::future::pending(),
+        async move {
+            let _ = stopped.await;
+        },
     ));
     Node {
         url,
         clock: clock.clone(),
         handle: probe,
         http: Client::new(),
+        stop: Some(stop),
         server,
         engine,
     }
+}
+
+pub async fn start_pair<F>(
+    dir_a: &Path,
+    dir_b: &Path,
+    clock_a: &TestClock,
+    clock_b: &TestClock,
+    build: F,
+) -> (Node, Node)
+where
+    F: Fn(u64, u16, u16, Box<dyn Fn() -> Peers + Send + Sync>) -> Cluster,
+{
+    let (listener_a, url_a) = listen().await;
+    let (listener_b, url_b) = listen().await;
+    let port_a = listener_a.local_addr().expect("address").port();
+    let port_b = listener_b.local_addr().expect("address").port();
+    let addrs = Arc::new(Mutex::new(BTreeMap::new()));
+    let cluster_a = build(1, port_a, port_b, peers_of(1, addrs.clone()));
+    let cluster_b = build(2, port_b, port_a, peers_of(2, addrs.clone()));
+    {
+        let mut addrs = addrs.lock().unwrap();
+        addrs.insert(1, format!("127.0.0.1:{port_a}"));
+        addrs.insert(2, format!("127.0.0.1:{port_b}"));
+    }
+    let a = start_on_listener(listener_a, url_a, dir_a, clock_a, Some(Arc::new(cluster_a))).await;
+    let b = start_on_listener(listener_b, url_b, dir_b, clock_b, Some(Arc::new(cluster_b))).await;
+    (a, b)
+}
+
+pub async fn start_pair_as<F>(
+    dir_a: &Path,
+    dir_b: &Path,
+    clock_a: &TestClock,
+    clock_b: &TestClock,
+    random_a: Box<dyn Random>,
+    random_b: Box<dyn Random>,
+    build: F,
+) -> (Node, Node)
+where
+    F: Fn(u64, u16, u16, Box<dyn Fn() -> Peers + Send + Sync>) -> Cluster,
+{
+    let (listener_a, url_a) = listen().await;
+    let (listener_b, url_b) = listen().await;
+    let port_a = listener_a.local_addr().expect("address").port();
+    let port_b = listener_b.local_addr().expect("address").port();
+    let addrs = Arc::new(Mutex::new(BTreeMap::new()));
+    let cluster_a = build(1, port_a, port_b, peers_of(1, addrs.clone()));
+    let cluster_b = build(2, port_b, port_a, peers_of(2, addrs.clone()));
+    {
+        let mut addrs = addrs.lock().unwrap();
+        addrs.insert(1, format!("127.0.0.1:{port_a}"));
+        addrs.insert(2, format!("127.0.0.1:{port_b}"));
+    }
+    let a = start_open(
+        RealFs,
+        listener_a,
+        url_a,
+        dir_a,
+        clock_a,
+        random_a,
+        Some(Arc::new(cluster_a)),
+    )
+    .await;
+    let b = start_open(
+        RealFs,
+        listener_b,
+        url_b,
+        dir_b,
+        clock_b,
+        random_b,
+        Some(Arc::new(cluster_b)),
+    )
+    .await;
+    (a, b)
+}
+
+// allow: three nodes each need a directory, a clock and a random source
+#[allow(clippy::too_many_arguments)]
+pub async fn start_trio_as<F>(
+    dir_a: &Path,
+    dir_b: &Path,
+    dir_c: &Path,
+    clock_a: &TestClock,
+    clock_b: &TestClock,
+    clock_c: &TestClock,
+    random_a: Box<dyn Random>,
+    random_b: Box<dyn Random>,
+    random_c: Box<dyn Random>,
+    build: F,
+) -> (Node, Node, Node)
+where
+    F: Fn(u64, &BTreeMap<u64, u16>, Box<dyn Fn() -> Peers + Send + Sync>) -> Cluster,
+{
+    let (listener_a, url_a) = listen().await;
+    let (listener_b, url_b) = listen().await;
+    let (listener_c, url_c) = listen().await;
+    let ports = BTreeMap::from([
+        (1, listener_a.local_addr().expect("address").port()),
+        (2, listener_b.local_addr().expect("address").port()),
+        (3, listener_c.local_addr().expect("address").port()),
+    ]);
+    let addrs = Arc::new(Mutex::new(BTreeMap::new()));
+    let cluster_a = build(1, &ports, peers_of(1, addrs.clone()));
+    let cluster_b = build(2, &ports, peers_of(2, addrs.clone()));
+    let cluster_c = build(3, &ports, peers_of(3, addrs.clone()));
+    {
+        let mut addrs = addrs.lock().unwrap();
+        for (id, port) in &ports {
+            addrs.insert(*id, format!("127.0.0.1:{port}"));
+        }
+    }
+    let a = start_open(
+        RealFs,
+        listener_a,
+        url_a,
+        dir_a,
+        clock_a,
+        random_a,
+        Some(Arc::new(cluster_a)),
+    )
+    .await;
+    let b = start_open(
+        RealFs,
+        listener_b,
+        url_b,
+        dir_b,
+        clock_b,
+        random_b,
+        Some(Arc::new(cluster_b)),
+    )
+    .await;
+    let c = start_open(
+        RealFs,
+        listener_c,
+        url_c,
+        dir_c,
+        clock_c,
+        random_c,
+        Some(Arc::new(cluster_c)),
+    )
+    .await;
+    (a, b, c)
+}
+
+fn peers_of(
+    me: u64,
+    addrs: Arc<Mutex<BTreeMap<u64, String>>>,
+) -> Box<dyn Fn() -> Peers + Send + Sync> {
+    Box::new(move || {
+        let addrs = addrs.lock().unwrap().clone();
+        Peers {
+            me,
+            leaders: addrs.keys().copied().collect(),
+            addrs,
+        }
+    })
 }
 
 pub async fn boot() -> (TempDir, Node) {
@@ -127,10 +315,16 @@ impl Node {
         request
     }
 
-    pub async fn stop(self) {
-        self.server.abort();
+    pub async fn stop(mut self) {
         drop(self.http);
         drop(self.handle);
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        let served = tokio::time::timeout(Duration::from_secs(10), self.server)
+            .await
+            .expect("the server stops");
+        served.expect("join").expect("clean stop");
         let stopped = tokio::time::timeout(Duration::from_secs(10), self.engine)
             .await
             .expect("the engine stops when the server goes");

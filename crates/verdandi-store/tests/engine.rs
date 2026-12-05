@@ -2026,6 +2026,235 @@ fn a_read_damage_of_a_run_that_compaction_moved_leaves_the_moved_run() {
 }
 
 #[test]
+fn a_real_restart_recovers_the_parquet_map() {
+    let rt = runtime();
+    std::fs::create_dir_all(env!("CARGO_TARGET_TMPDIR")).expect("target tmp dir");
+    let dir = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("temp dir");
+    let clock = TestClock::new(1_000);
+    let first = boot(&rt, &RealFs, dir.path(), &clock);
+    let dead: Vec<Vec<u8>> = (0..6)
+        .map(|_| format!(r#"{{"amount":0,"pad":"{}"}}"#, "x".repeat(100)).into_bytes())
+        .collect();
+    let dead: Vec<&[u8]> = dead.iter().map(Vec::as_slice).collect();
+    publish(&rt, &first, "s", &dead);
+    rt.block_on(first.handle.delete_stream("s".to_owned()))
+        .expect("delete");
+    publish(
+        &rt,
+        &first,
+        "s",
+        &[&b"{\"amount\":1}"[..], &b"{\"amount\":2}"[..]],
+    );
+    clock.advance(IDLE_SEAL_MS);
+    rt.block_on(first.handle.compact()).expect("compact");
+    let names = || -> Vec<String> {
+        std::fs::read_dir(dir.path())
+            .expect("list")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+    };
+    let parquet = || -> Vec<String> {
+        names()
+            .into_iter()
+            .filter(|name| name.starts_with("pq-") && name.ends_with(".parquet"))
+            .collect()
+    };
+    let mut found = parquet();
+    for _ in 0..60 {
+        if !found.is_empty() {
+            break;
+        }
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(50)).await });
+        found = parquet();
+    }
+    assert!(!found.is_empty(), "no parquet file: {:?}", names());
+    let segments = rt.block_on(first.handle.segments()).expect("segments");
+    let before = rt.block_on(first.handle.schema_stats("s")).expect("stats");
+    assert!(!before.covered.is_empty(), "{segments:?} {before:?}");
+    let covered = before
+        .covered
+        .iter()
+        .next()
+        .copied()
+        .expect("a covered segment");
+    drop(first.handle);
+    first.task.abort();
+    drop(rt);
+    let rt = runtime();
+    let second = boot(&rt, &RealFs, dir.path(), &clock);
+    let dirty = rt.block_on(second.handle.dirty()).expect("dirty");
+    assert!(
+        dirty.is_disjoint(&before.covered),
+        "{dirty:?} {:?}",
+        before.covered
+    );
+    let after = rt.block_on(second.handle.schema_stats("s")).expect("stats");
+    assert!(
+        after.covered.contains(&covered),
+        "{:?} {:?}",
+        after.covered,
+        before.covered
+    );
+    second.task.abort();
+}
+
+#[test]
+fn a_non_leader_compacts_without_parquet_and_first_use_builds_it() {
+    let rt = runtime();
+    let (_clock, dir, node) = compacted_without_parquet(&rt);
+    let mut found = data_names(dir.path());
+    for _ in 0..60 {
+        let cmp = found.iter().any(|name| name.starts_with("cmp-"));
+        let pq = found.iter().any(|name| name.starts_with("pq-"));
+        if cmp && !pq {
+            break;
+        }
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(50)).await });
+        found = data_names(dir.path());
+    }
+    assert!(
+        found.iter().any(|name| name.starts_with("cmp-")),
+        "{found:?}"
+    );
+    assert!(
+        !found.iter().any(|name| name.starts_with("pq-")),
+        "{found:?}"
+    );
+
+    let owned: BTreeSet<SegmentId> = rt
+        .block_on(node.handle.segments())
+        .expect("segments")
+        .into_iter()
+        .collect();
+    rt.block_on(node.handle.lead(owned, u64::MAX))
+        .expect("lead");
+    rt.block_on(node.handle.compact()).expect("compact");
+    let mut found = data_names(dir.path());
+    for _ in 0..60 {
+        if found.iter().any(|name| name.starts_with("pq-")) {
+            break;
+        }
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(50)).await });
+        found = data_names(dir.path());
+    }
+    assert!(
+        found.iter().any(|name| name.starts_with("pq-")),
+        "{found:?}"
+    );
+    let stats = rt.block_on(node.handle.schema_stats("s")).expect("stats");
+    assert!(!stats.covered.is_empty(), "{:?}", stats.covered);
+    stop(&rt, node).expect("clean stop");
+}
+
+#[test]
+fn a_lost_lead_retires_the_parquet_file() {
+    let rt = runtime();
+    let (_clock, dir, node) = compacted_without_parquet(&rt);
+    let owned: BTreeSet<SegmentId> = rt
+        .block_on(node.handle.segments())
+        .expect("segments")
+        .into_iter()
+        .collect();
+    rt.block_on(node.handle.lead(owned, u64::MAX))
+        .expect("lead");
+    rt.block_on(node.handle.compact()).expect("compact");
+    let mut found = data_names(dir.path());
+    for _ in 0..60 {
+        if found.iter().any(|name| name.starts_with("pq-")) {
+            break;
+        }
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(50)).await });
+        found = data_names(dir.path());
+    }
+    assert!(
+        found.iter().any(|name| name.starts_with("pq-")),
+        "{found:?}"
+    );
+
+    rt.block_on(node.handle.lead(BTreeSet::new(), u64::MAX))
+        .expect("unlead");
+    let mut found = data_names(dir.path());
+    for _ in 0..40 {
+        if !found.iter().any(|name| name.starts_with("pq-")) {
+            break;
+        }
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(50)).await });
+        found = data_names(dir.path());
+    }
+    assert!(
+        !found.iter().any(|name| name.starts_with("pq-")),
+        "{found:?}"
+    );
+    let stats = rt.block_on(node.handle.schema_stats("s")).expect("stats");
+    assert!(stats.covered.is_empty(), "{:?}", stats.covered);
+    stop(&rt, node).expect("clean stop");
+}
+
+#[test]
+fn a_lease_registers_and_drops() {
+    let rt = runtime();
+    let fs = FaultFs::new(205, 1 << 40);
+    let clock = TestClock::new(1_000);
+    let node = boot(&rt, &fs, Path::new(DATA), &clock);
+    let published = publish(&rt, &node, "s", &[b"a"]);
+    let segment = SegmentId {
+        incarnation: published[0].incarnation,
+        seq: 0,
+    };
+    let lease = rt
+        .block_on(node.handle.lease(BTreeSet::from([segment])))
+        .expect("lease");
+    drop(lease);
+    rt.block_on(node.handle.compact()).expect("compact");
+    publish(&rt, &node, "s", &[b"b"]);
+    stop(&rt, node).expect("clean stop");
+}
+
+fn compacted_without_parquet(rt: &Runtime) -> (TestClock, TempDir, Node) {
+    std::fs::create_dir_all(env!("CARGO_TARGET_TMPDIR")).expect("target tmp dir");
+    let dir = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("temp dir");
+    let clock = TestClock::new(1_000);
+    let node = boot(rt, &RealFs, dir.path(), &clock);
+    let dead: Vec<Vec<u8>> = (0..6)
+        .map(|_| format!(r#"{{"amount":0,"pad":"{}"}}"#, "x".repeat(100)).into_bytes())
+        .collect();
+    let dead: Vec<&[u8]> = dead.iter().map(Vec::as_slice).collect();
+    publish(rt, &node, "s", &dead);
+    rt.block_on(node.handle.delete_stream("s".to_owned()))
+        .expect("delete");
+    publish(
+        rt,
+        &node,
+        "s",
+        &[&b"{\"amount\":1}"[..], &b"{\"amount\":2}"[..]],
+    );
+    rt.block_on(node.handle.lead(BTreeSet::new(), u64::MAX))
+        .expect("lead");
+    clock.advance(IDLE_SEAL_MS);
+    rt.block_on(node.handle.compact()).expect("compact");
+    (clock, dir, node)
+}
+
+fn data_names(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .expect("list")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect()
+}
+
+#[test]
 fn a_replay_from_a_message_id_stays_the_id_floor_after_its_segment_goes() {
     let rt = runtime();
     let fs = FaultFs::new(65, 1 << 40);

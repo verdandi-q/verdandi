@@ -377,7 +377,12 @@ pub(crate) async fn gather<'a>(
     Ok((read, release))
 }
 
-fn view<'a>(delivery: &'a Delivery, message: &'a Message) -> View<'a> {
+pub(crate) fn view_message<'a>(
+    id: MessageId,
+    stream: &'a str,
+    attempt: u32,
+    message: &'a Message,
+) -> View<'a> {
     let headers: BTreeMap<&str, &str> = message
         .headers
         .iter()
@@ -394,10 +399,10 @@ fn view<'a>(delivery: &'a Delivery, message: &'a Message) -> View<'a> {
         Err(_) => (None, Some(STANDARD.encode(&message.value))),
     };
     View {
-        id: delivery.handed.id.to_string(),
-        stream: &delivery.handed.stream,
-        at: rfc3339(delivery.handed.id.ms()),
-        attempt: delivery.handed.attempt,
+        id: id.to_string(),
+        stream,
+        at: rfc3339(id.ms()),
+        attempt,
         headers,
         value,
         value_base64,
@@ -408,6 +413,15 @@ fn view<'a>(delivery: &'a Delivery, message: &'a Message) -> View<'a> {
             error: o.error.as_deref(),
         }),
     }
+}
+
+fn view<'a>(delivery: &'a Delivery, message: &'a Message) -> View<'a> {
+    view_message(
+        delivery.handed.id,
+        &delivery.handed.stream,
+        delivery.handed.attempt,
+        message,
+    )
 }
 
 fn rfc3339(ms: u64) -> String {

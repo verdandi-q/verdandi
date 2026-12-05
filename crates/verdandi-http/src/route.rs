@@ -23,8 +23,8 @@ use crate::hello::Cluster;
 pub const HOP: &str = "x-vd-hop";
 pub const HOP_PATH: &str = "x-vd-hop-path";
 pub const PARTIAL: &str = "x-vd-partial";
-const HTTP_PORT: u16 = 8080;
 const CALL: Duration = Duration::from_secs(5);
+const CALL_QUERY: Duration = Duration::from_secs(6);
 const HOP_SKEW_MS: u64 = 5_000;
 const HOP_PREFIX: &str = "hop:";
 
@@ -58,6 +58,16 @@ fn client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .timeout(CALL)
+            .build()
+            .unwrap_or_default()
+    })
+}
+
+fn query_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(CALL_QUERY)
             .build()
             .unwrap_or_default()
     })
@@ -172,7 +182,7 @@ impl Route {
         body: Bytes,
     ) -> Option<(StatusCode, Bytes)> {
         let mut addr: SocketAddr = self.peers.addrs.get(&id)?.parse().ok()?;
-        addr.set_port(HTTP_PORT);
+        addr.set_port(self.cluster.http_port(id));
         let path_id = fingerprint(method.as_str(), path);
         let mut request = client()
             .request(method, format!("http://{addr}{path}"))
@@ -185,6 +195,38 @@ impl Route {
         let sent = request.body(body).send().await.ok()?;
         let status = sent.status();
         Some((status, sent.bytes().await.ok()?))
+    }
+
+    pub(crate) async fn ask_all(&self, path: &str) -> Vec<(u64, Option<Bytes>)> {
+        let asked = self
+            .peers
+            .addrs
+            .keys()
+            .copied()
+            .filter(|id| *id != self.peers.me);
+        join_all(asked.map(|id| async move { (id, self.ask(id, path).await) })).await
+    }
+
+    pub(crate) async fn ask_one(&self, id: u64, path: &str) -> Option<Bytes> {
+        self.ask(id, path).await
+    }
+
+    async fn ask(&self, id: u64, path: &str) -> Option<Bytes> {
+        let mut addr: SocketAddr = self.peers.addrs.get(&id)?.parse().ok()?;
+        addr.set_port(self.cluster.http_port(id));
+        let path_id = fingerprint(Method::GET.as_str(), path);
+        let mut request = query_client()
+            .request(Method::GET, format!("http://{addr}{path}"))
+            .header(HOP, self.token(id, path_id)?)
+            .header(HOP_PATH, format!("{path_id:016x}"));
+        if let Some(authorization) = self.authorization.as_deref() {
+            request = request.header(header::AUTHORIZATION, authorization);
+        }
+        let sent = request.send().await.ok()?;
+        if sent.status() != StatusCode::OK {
+            return None;
+        }
+        sent.bytes().await.ok()
     }
 
     pub(crate) async fn take(&self, path: &str) -> Option<Response> {

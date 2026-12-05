@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
+use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,7 +7,8 @@ use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 
 use tokio::sync::{mpsc as channel, oneshot};
-use verdandi_core::ids::{Address, SegmentId};
+use verdandi_core::ids::{Address, MessageId, SegmentId};
+use verdandi_query::writer::{self, Row, Written};
 
 use crate::block::{
     BLOCK_HEADER_LEN, BlockHeader, FILE_HEADER_LEN, FileHeader, FileKind, encode_block,
@@ -26,10 +27,12 @@ pub(crate) struct Input {
     pub(crate) segments: BTreeSet<SegmentId>,
     pub(crate) pinned: BTreeSet<SegmentId>,
     pub(crate) recheck: bool,
+    pub(crate) force: bool,
 }
 
 pub(crate) struct Job {
     pub(crate) inputs: Vec<Input>,
+    pub(crate) build: BTreeSet<SegmentId>,
 }
 
 pub(crate) struct Scanned {
@@ -37,11 +40,13 @@ pub(crate) struct Scanned {
     pub(crate) commit_ms: u64,
     pub(crate) runs: Vec<u32>,
     pub(crate) controls: Vec<Control>,
+    pub(crate) streams: BTreeSet<String>,
 }
 
 pub(crate) struct Keep {
     pub(crate) runs: Vec<bool>,
     pub(crate) controls: Vec<Control>,
+    pub(crate) tombstones: BTreeMap<String, MessageId>,
 }
 
 pub(crate) struct Output {
@@ -55,6 +60,7 @@ pub(crate) struct Output {
     pub(crate) segments: Vec<SegmentId>,
     pub(crate) runs: Vec<(Address, u64)>,
     pub(crate) fields: BTreeMap<(SegmentId, String), StreamFields>,
+    pub(crate) parquet: Vec<(SegmentId, PathBuf, u64, Written)>,
 }
 
 pub(crate) enum Report {
@@ -128,6 +134,7 @@ struct Moved {
     body: Vec<u8>,
     entries: Vec<RunEntry>,
     positions: Vec<u32>,
+    tombstones: BTreeMap<String, MessageId>,
 }
 
 enum Stop {
@@ -158,6 +165,23 @@ fn full(e: &io::Error) -> bool {
         e.kind(),
         io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
     )
+}
+
+struct Sink<'a, F> {
+    file: &'a F,
+    offset: u64,
+}
+
+impl<F: FsFile> Write for Sink<'_, F> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.file.write_at(buf, self.offset)?;
+        self.offset += buf.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 fn fields_of(segments: &[(SegmentId, Vec<Moved>)]) -> BTreeMap<(SegmentId, String), StreamFields> {
@@ -252,7 +276,7 @@ impl<F: Fs> Pass<F> {
             }
             if end_after(out.end, &copies).is_none() {
                 self.delete(std::mem::take(&mut plain))?;
-                if self.flush(&mut out)? {
+                if self.flush(&mut out, &job.build)? {
                     done.append(&mut waiting);
                 } else {
                     waiting.clear();
@@ -267,7 +291,7 @@ impl<F: Fs> Pass<F> {
             }
         }
         self.delete(plain)?;
-        if room && self.flush(&mut out)? {
+        if room && self.flush(&mut out, &job.build)? {
             done.append(&mut waiting);
         }
         self.delete(done)
@@ -351,12 +375,14 @@ impl<F: Fs> Pass<F> {
                 commit_ms: header.commit_ms,
                 runs: positions.clone(),
                 controls: body.controls.clone(),
+                streams: body.runs.iter().map(|(e, _)| e.stream.clone()).collect(),
             })
             .collect();
         let (reply, answer) = oneshot::channel();
         self.report(Report::Ask(asked, reply))?;
         let keeps = answer.blocking_recv().map_err(|_| Stop::Gone)?;
-        if same
+        if !input.force
+            && same
             && blocks.iter().zip(&keeps).all(|((_, body, _), keep)| {
                 keep.runs.iter().all(|k| *k) && keep.controls.len() == body.controls.len()
             })
@@ -384,12 +410,13 @@ impl<F: Fs> Pass<F> {
                 body,
                 entries,
                 positions: kept,
+                tombstones: keep.tombstones,
             });
         }
         Ok(Some(out.into_iter().collect()))
     }
 
-    fn flush(&self, out: &mut Out) -> Result<bool, Stop> {
+    fn flush(&self, out: &mut Out, build: &BTreeSet<SegmentId>) -> Result<bool, Stop> {
         let segments = std::mem::take(&mut out.segments);
         let planned = std::mem::replace(&mut out.end, FILE_HEADER_LEN as u64);
         if segments.is_empty() {
@@ -419,6 +446,15 @@ impl<F: Fs> Pass<F> {
         };
         self.fs.rename(&temp, &path).map_err(|_| Stop::Failed)?;
         self.fs.sync_dir(&self.dir).map_err(|_| Stop::Failed)?;
+        let mut parquet = Vec::new();
+        for (segment, copies) in &segments {
+            if !build.contains(segment) {
+                continue;
+            }
+            if let Some((parquet_path, written)) = self.parquet(*segment, copies, epoch) {
+                parquet.push((*segment, parquet_path, epoch, written));
+            }
+        }
         let (file, len, runs) = written;
         let fields = fields_of(&segments);
         let copies = segments.iter().flat_map(|(_, copies)| copies);
@@ -444,8 +480,91 @@ impl<F: Fs> Pass<F> {
             segments: ids,
             runs,
             fields,
+            parquet,
         }))?;
         Ok(true)
+    }
+
+    fn parquet(
+        &self,
+        segment: SegmentId,
+        copies: &[Moved],
+        epoch: u64,
+    ) -> Option<(PathBuf, Written)> {
+        let mut tombstones: BTreeMap<String, MessageId> = BTreeMap::new();
+        for copy in copies {
+            for (stream, id) in &copy.tombstones {
+                let slot = tombstones.entry(stream.clone()).or_insert(*id);
+                *slot = (*slot).max(*id);
+            }
+        }
+        let mut kept: Vec<(Message, String)> = Vec::new();
+        for copy in copies {
+            let body = records::decode(&copy.body).ok()?;
+            for (entry, bytes) in &body.runs {
+                let messages = records::decode_run(bytes, entry.count).ok()?;
+                for message in messages {
+                    if tombstones
+                        .get(&entry.stream)
+                        .is_some_and(|up_to| message.id <= *up_to)
+                    {
+                        continue;
+                    }
+                    kept.push((message, entry.stream.clone()));
+                }
+            }
+        }
+        if kept.is_empty() {
+            return None;
+        }
+        let ids: Vec<String> = kept
+            .iter()
+            .map(|(message, _)| message.id.to_string())
+            .collect();
+        let text = segment.to_string();
+        let rows: Vec<Row<'_>> = kept
+            .iter()
+            .zip(&ids)
+            .map(|((message, stream), id)| Row {
+                id,
+                segment: &text,
+                stream: stream.as_str(),
+                at_ms: message.id.ms(),
+                headers: &message.headers,
+                value: &message.value,
+            })
+            .collect();
+        let stamps: BTreeMap<String, String> = tombstones
+            .iter()
+            .map(|(stream, id)| (stream.clone(), id.to_string()))
+            .collect();
+        let name = format!("pq-{segment}-{epoch:016x}");
+        let temp = self.dir.join(format!("{name}.tmp"));
+        let final_path = self.dir.join(format!("{name}.parquet"));
+        let result = (|| -> io::Result<Written> {
+            let file = self.fs.create(&temp)?;
+            let written = writer::write(
+                Sink {
+                    file: &file,
+                    offset: 0,
+                },
+                &rows,
+                epoch,
+                &stamps,
+            )
+            .map_err(io::Error::other)?;
+            file.sync_data()?;
+            self.fs.rename(&temp, &final_path)?;
+            self.fs.sync_dir(&self.dir)?;
+            Ok(written)
+        })();
+        match result {
+            Ok(written) => Some((final_path, written)),
+            Err(_) => {
+                self.fs.remove(&temp).ok();
+                None
+            }
+        }
     }
 
     fn write(
@@ -497,10 +616,12 @@ impl<F: Fs> Pass<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fs::RealFs;
+    use crate::fs::{FsStat, RealFile, RealFs};
     use crate::log::Log;
     use crate::records::Message;
     use crate::recovery::recover;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::file::reader::{FileReader, SerializedFileReader};
     use verdandi_core::Timing;
     use verdandi_core::bounds::{Bound, Kind};
     use verdandi_core::filter::Scalar;
@@ -535,6 +656,17 @@ mod tests {
         dir: &Path,
         blocks: &[Block<'_>],
     ) -> (Output, SegmentId) {
+        run_pass_with(rt, dir, blocks, RealFs, BTreeMap::new(), true)
+    }
+
+    fn run_pass_with<G: Fs>(
+        rt: &tokio::runtime::Runtime,
+        dir: &Path,
+        blocks: &[Block<'_>],
+        fs: G,
+        tombstones: BTreeMap<String, MessageId>,
+        build_all: bool,
+    ) -> (Output, SegmentId) {
         let log = Log::start(
             RealFs,
             1,
@@ -563,13 +695,19 @@ mod tests {
             panic!("one segment file: {files:?}");
         };
         let mut compactor =
-            Compactor::start(RealFs, dir.to_path_buf(), Arc::default()).expect("compactor");
+            Compactor::start(fs, dir.to_path_buf(), Arc::default()).expect("compactor");
         assert!(compactor.send(Job {
+            build: if build_all {
+                segments.clone()
+            } else {
+                BTreeSet::new()
+            },
             inputs: vec![Input {
                 path: dir.join(name),
                 segments,
                 pinned: BTreeSet::new(),
                 recheck: false,
+                force: false,
             }],
         }));
         let mut written = None;
@@ -582,6 +720,7 @@ mod tests {
                         .map(|(s, (_, mask))| Keep {
                             runs: mask.clone(),
                             controls: s.controls,
+                            tombstones: tombstones.clone(),
                         })
                         .collect();
                     reply.send(keeps).ok();
@@ -643,11 +782,13 @@ mod tests {
         let mut compactor =
             Compactor::start(RealFs, dir.to_path_buf(), Arc::default()).expect("compactor");
         assert!(compactor.send(Job {
+            build: segments.clone(),
             inputs: vec![Input {
                 path: dir.join(name),
                 segments,
                 pinned: BTreeSet::new(),
                 recheck: true,
+                force: false,
             }],
         }));
         loop {
@@ -658,6 +799,7 @@ mod tests {
                         .map(|s| Keep {
                             runs: vec![true; s.runs.len()],
                             controls: s.controls,
+                            tombstones: BTreeMap::new(),
                         })
                         .collect();
                     reply.send(keeps).ok();
@@ -669,6 +811,109 @@ mod tests {
         }
         rt.block_on(compactor.close());
         assert_eq!(files(), before);
+    }
+
+    #[test]
+    fn a_forced_input_rewrites_even_when_nothing_is_removable() {
+        let (rt, tmp) = fixture();
+        let dir = tmp.path();
+        let runs = vec![("s", vec![numbered(0, 5), numbered(1, 9)])];
+        let (first, segment) = run_pass(&rt, dir, &[(runs, vec![true])]);
+        let segments = BTreeSet::from([segment]);
+        let kept = pass_on(
+            &rt,
+            dir,
+            first.path.clone(),
+            segments.clone(),
+            vec![true],
+            true,
+            false,
+        );
+        assert!(kept.is_none(), "an unforced recheck must not rewrite");
+        let forced = pass_on(&rt, dir, first.path, segments, vec![true], true, true)
+            .expect("a forced input always writes");
+        assert_eq!(forced.parquet.len(), 1);
+        assert!(forced.parquet[0].1.exists());
+    }
+
+    #[test]
+    fn a_non_leader_rewrites_the_cmp_but_writes_no_parquet() {
+        let (rt, tmp) = fixture();
+        let runs = vec![("s", vec![numbered(0, 5), numbered(1, 9)])];
+        let (local, _) = run_pass_with(
+            &rt,
+            tmp.path(),
+            &[(runs, vec![true])],
+            RealFs,
+            BTreeMap::new(),
+            false,
+        );
+        assert!(local.parquet.is_empty(), "a non-leader wrote parquet");
+        let name = local
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("name");
+        assert!(name.starts_with("cmp-"), "{name}");
+        assert!(local.path.exists());
+
+        let (rt, tmp) = fixture();
+        let runs = vec![("s", vec![numbered(0, 5), numbered(1, 9)])];
+        let (led, _) = run_pass_with(
+            &rt,
+            tmp.path(),
+            &[(runs, vec![true])],
+            RealFs,
+            BTreeMap::new(),
+            true,
+        );
+        assert_eq!(led.parquet.len(), 1);
+    }
+
+    fn pass_on(
+        rt: &tokio::runtime::Runtime,
+        dir: &Path,
+        path: PathBuf,
+        segments: BTreeSet<SegmentId>,
+        mask: Vec<bool>,
+        recheck: bool,
+        force: bool,
+    ) -> Option<Output> {
+        let build = segments.clone();
+        let mut compactor =
+            Compactor::start(RealFs, dir.to_path_buf(), Arc::default()).expect("compactor");
+        assert!(compactor.send(Job {
+            inputs: vec![Input {
+                path,
+                segments,
+                pinned: BTreeSet::new(),
+                recheck,
+                force,
+            }],
+            build,
+        }));
+        let mut written = None;
+        loop {
+            match rt.block_on(compactor.reports.recv()) {
+                Some(Report::Ask(scanned, reply)) => {
+                    let keeps = scanned
+                        .into_iter()
+                        .map(|s| Keep {
+                            runs: mask.clone(),
+                            controls: s.controls,
+                            tombstones: BTreeMap::new(),
+                        })
+                        .collect();
+                    reply.send(keeps).ok();
+                }
+                Some(Report::Output(output)) => written = Some(output),
+                Some(Report::Deleted(..)) => {}
+                Some(Report::Done) => break,
+                _ => panic!("an unexpected report"),
+            }
+        }
+        rt.block_on(compactor.close());
+        written
     }
 
     #[test]
@@ -742,5 +987,130 @@ mod tests {
                 max: Scalar::Int(3)
             }
         );
+    }
+
+    fn parquet_ids(path: &Path) -> Vec<String> {
+        let file = std::fs::File::open(path).expect("open parquet");
+        let reader = SerializedFileReader::new(file).expect("reader");
+        reader
+            .get_row_iter(None)
+            .expect("rows")
+            .map(
+                |row| match row.expect("row").get_column_iter().next().expect("id").1 {
+                    parquet::record::Field::Str(id) => id.clone(),
+                    other => panic!("the id is not a string: {other:?}"),
+                },
+            )
+            .collect()
+    }
+
+    #[test]
+    fn a_pass_writes_one_parquet_file_per_segment() {
+        let (rt, tmp) = fixture();
+        let runs = vec![("s", vec![numbered(0, 5), numbered(1, 9)])];
+        let (output, segment) = run_pass(&rt, tmp.path(), &[(runs, vec![true])]);
+        assert_eq!(output.parquet.len(), 1);
+        let (held, path, epoch, written) = &output.parquet[0];
+        assert_eq!(*held, segment);
+        let stream = written.stats.streams.get("s").expect("stream stats");
+        assert_eq!(stream.messages, 2);
+        assert_eq!(
+            stream.leaves.get("value.n").map(|leaf| leaf.present),
+            Some(2)
+        );
+        assert!(path.exists());
+        let name = path.file_name().and_then(|n| n.to_str()).expect("name");
+        assert!(name.starts_with("pq-"));
+        let cmp = output
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("cmp");
+        assert!(cmp.ends_with(&format!("-{epoch:016x}.vdl")));
+        let file = std::fs::File::open(path).expect("open parquet");
+        let batches: Vec<_> = ParquetRecordBatchReaderBuilder::try_new(file)
+            .expect("builder")
+            .build()
+            .expect("reader")
+            .map(|batch| batch.expect("batch"))
+            .collect();
+        let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+        assert_eq!(rows, 2);
+        assert_eq!(
+            parquet_ids(path),
+            vec![numbered(0, 5).id.to_string(), numbered(1, 9).id.to_string()]
+        );
+    }
+
+    #[test]
+    fn a_tombstone_is_not_written_to_the_parquet_file() {
+        let (rt, tmp) = fixture();
+        let runs = vec![("s", vec![numbered(0, 5), numbered(1, 9)])];
+        let (output, _) = run_pass_with(
+            &rt,
+            tmp.path(),
+            &[(runs, vec![true])],
+            RealFs,
+            BTreeMap::from([("s".to_owned(), numbered(0, 5).id)]),
+            true,
+        );
+        assert_eq!(output.parquet.len(), 1);
+        assert_eq!(
+            parquet_ids(&output.parquet[0].1),
+            vec![numbered(1, 9).id.to_string()]
+        );
+    }
+
+    struct Failing(RealFs);
+
+    impl Fs for Failing {
+        type File = RealFile;
+
+        fn create(&self, path: &Path) -> io::Result<RealFile> {
+            if path.to_string_lossy().contains("pq-") {
+                return Err(io::Error::other("injected"));
+            }
+            self.0.create(path)
+        }
+
+        fn open(&self, path: &Path) -> io::Result<RealFile> {
+            self.0.open(path)
+        }
+
+        fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+            self.0.sync_dir(dir)
+        }
+
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.0.rename(from, to)
+        }
+
+        fn remove(&self, path: &Path) -> io::Result<()> {
+            self.0.remove(path)
+        }
+
+        fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
+            self.0.list(dir)
+        }
+
+        fn statfs(&self, path: &Path) -> io::Result<FsStat> {
+            self.0.statfs(path)
+        }
+    }
+
+    #[test]
+    fn a_parquet_write_failure_still_installs_the_cmp_file() {
+        let (rt, tmp) = fixture();
+        let runs = vec![("s", vec![numbered(0, 5), numbered(1, 9)])];
+        let (output, _) = run_pass_with(
+            &rt,
+            tmp.path(),
+            &[(runs, vec![true])],
+            Failing(RealFs),
+            BTreeMap::new(),
+            true,
+        );
+        assert!(output.path.exists());
+        assert!(output.parquet.is_empty());
     }
 }

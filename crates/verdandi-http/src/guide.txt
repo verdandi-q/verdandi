@@ -86,6 +86,32 @@ Use curl -N. Without it, curl holds the output back.
   curl -N "http://{host}/s/orders?from=now&follow"
 Send Accept: text/event-stream with follow for server-sent events.
 
+SCHEMA
+Show the fields of a stream, their JSON types and their null rates.
+  curl http://{host}/s/orders/schema
+With no Parquet file it reads up to 10,000 messages, and source says scan.
+
+SEARCH
+Search many streams with one call. It leases nothing and creates no group.
+  curl "http://{host}/q?stream=orders&limit=10"
+stream: a stream name, or a pattern such as orders* or *.dead.billing.
+where: an optional filter on the same fields as a read, such as value.total > 100.
+  curl "http://{host}/q?stream=*.dead.billing&where=error~'timeout'"
+since and until: an RFC 3339 time, -7d, now, or a message id. Since defaults to 24 hours before until, and until defaults to now.
+asOf: a full message id. Rows after it are left out.
+limit: most messages, 1 to 10000, default 100. A limit entry in partial says that more matched.
+format: json (default), ndjson or csv. CSV columns are id,stream,at,attempt,headers,encoding,value.
+The JSON reply is {"messages":[...],"asOf":"id or null","cost":0,"partial":[]}.
+cost is the bytes read. partial names uncovered, damaged and limit, never a segment id.
+
+GRAPHQL
+Query the same data from a browser or with one POST.
+  curl http://{host}/graphql
+GET /graphql gives the explorer. It is read-only, so a real query needs a token in the header.
+  curl -H "Authorization: Bearer {token}" -H "Content-Type: application/json" -d '{"query":"{ search(stream: \"s\") { messages { id } } }"}' http://{host}/graphql
+The fields are search, aggregate and progress. They take the SEARCH and GROUPS arguments.
+A bad query is 200 with an errors array. The body is at most 64 KiB.
+
 GROUPS
 Show the count of work of a group.
   curl http://{host}/g/billing

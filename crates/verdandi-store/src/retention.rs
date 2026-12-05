@@ -87,6 +87,7 @@ pub(crate) fn select(
                 segments,
                 pinned,
                 recheck,
+                force: false,
             };
             inputs.push((
                 held > 0 || info.carried > 0 || info.controls,

@@ -7,7 +7,8 @@ use utoipa::OpenApi;
 use crate::answers;
 use crate::auth;
 use crate::error::{ErrorBody, Fail};
-use crate::{Cluster, Node, groups, publish, ready, root, settle, streams, take};
+use crate::schema;
+use crate::{Cluster, Node, graphql, groups, publish, q, ready, root, settle, streams, take};
 
 #[derive(OpenApi)]
 #[openapi(paths(
@@ -26,6 +27,10 @@ use crate::{Cluster, Node, groups, publish, ready, root, settle, streams, take};
     groups::put,
     groups::patch,
     groups::forget,
+    q::search,
+    graphql::explorer,
+    graphql::execute,
+    schema::schema,
 ))]
 struct Api;
 

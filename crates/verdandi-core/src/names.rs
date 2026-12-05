@@ -55,6 +55,10 @@ pub fn matches(selector: &str, stream: &str) -> bool {
     selector == stream || (!stream.starts_with('_') && !is_dead(stream) && glob(selector, stream))
 }
 
+pub fn search_matches(selector: &str, stream: &str) -> bool {
+    selector == stream || glob(selector, stream)
+}
+
 fn glob(pattern: &str, text: &str) -> bool {
     let (p, t) = (pattern.as_bytes(), text.as_bytes());
     let (mut pi, mut ti) = (0, 0);
@@ -196,6 +200,15 @@ mod tests {
         assert!(!matches("*", "_auth"));
         assert!(matches("orders.dead.billing", "orders.dead.billing"));
         assert!(matches("_auth", "_auth"));
+    }
+
+    #[test]
+    fn search_matches_takes_dead_streams_and_exact_names_with_no_exclusions() {
+        assert!(search_matches("orders*", "orders"));
+        assert!(search_matches("orders*", "orders.dead.billing"));
+        assert!(search_matches("*.dead.billing", "orders.dead.billing"));
+        assert!(!search_matches("orders*", "audit"));
+        assert!(!search_matches("orders", "payments"));
     }
 
     #[test]

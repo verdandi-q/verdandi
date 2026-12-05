@@ -247,6 +247,16 @@ fn walk(path: &mut Vec<String>, value: &serde_json::Value, leaves: &mut BTreeMap
     }
 }
 
+fn rank(path: &str) -> u8 {
+    if path == "value" || path.starts_with("value.") {
+        0
+    } else if path == "header" || path.starts_with("header.") {
+        1
+    } else {
+        2
+    }
+}
+
 fn path_key(path: &[&str]) -> String {
     let mut key = String::new();
     for (index, name) in path.iter().enumerate() {
@@ -263,11 +273,13 @@ fn path_key(path: &[&str]) -> String {
 }
 
 fn entry_bytes(entry: &StreamFields) -> usize {
-    4 + entry
-        .fields
-        .iter()
-        .map(|(path, field)| path.len() + 2 + field.min.bytes() + field.max.bytes())
-        .sum::<usize>()
+    let per_field = std::mem::size_of::<Field>() + std::mem::size_of::<(SegmentId, String)>() + 64;
+    4 + std::mem::size_of::<StreamFields>()
+        + entry
+            .fields
+            .iter()
+            .map(|(path, field)| per_field + path.len() + field.min.bytes() + field.max.bytes())
+            .sum::<usize>()
 }
 
 #[derive(Debug, Default)]
@@ -296,7 +308,9 @@ impl Fields {
         }
         let mut fields = BTreeMap::new();
         let mut budget = MAX_INDEXED_PATHS;
-        for (path, leaf) in leaves {
+        let mut ordered: Vec<(String, Leaf)> = leaves.into_iter().collect();
+        ordered.sort_by_key(|(path, _)| rank(path));
+        for (path, leaf) in ordered {
             let field = match leaf.state {
                 Some(aggregate) if !leaf.mixed && budget > 0 => {
                     budget -= 1;
@@ -538,6 +552,32 @@ mod tests {
         let covered_to = messages.chunks(2).map(|run| run[0].position).max().unwrap();
         let entry = Fields::build(segment(1), "orders", &messages, covered_to);
         assert_eq!(entry.covered_to, 200);
+    }
+
+    #[test]
+    fn entry_bytes_counts_the_live_heap() {
+        let mut fields = BTreeMap::new();
+        fields.insert(
+            "value.n".to_owned(),
+            Field::indexed(Aggregate::Int { min: 5, max: 5 }),
+        );
+        let entry = StreamFields {
+            fields,
+            covered_to: 0,
+        };
+        assert!(entry_bytes(&entry) >= std::mem::size_of::<Field>() + 64);
+    }
+
+    #[test]
+    fn value_paths_are_indexed_before_headers() {
+        let mut m = message(0, serde_json::json!({"amount": 5}));
+        m.headers = (0..64).map(|n| (format!("a{n}"), "v".to_owned())).collect();
+        let entry = Fields::build(segment(1), "orders", &[m], 0);
+        assert_eq!(
+            entry.bound(&["value", "amount"]),
+            scalar(Kind::Int, Scalar::Int(5), Scalar::Int(5))
+        );
+        assert!(entry.fields["value.amount"].present);
     }
 
     #[test]

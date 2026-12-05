@@ -26,6 +26,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 
 [features]
+duckdb = ["verdandi-http/duckdb"]
 next-format = []
 slow-repair = ["verdandi-core/slow-repair"]
 short-horizon = ["verdandi-core/short-horizon"]

@@ -1,5 +1,5 @@
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -21,6 +21,7 @@ pub const SKEW_MS: u64 = 30_000;
 const SEEN_FOR: Duration = Duration::from_secs(60);
 const SEEN_MAX: usize = 4096;
 const DENIED_EVERY: Duration = Duration::from_secs(1);
+const DEFAULT_HTTP_PORT: u16 = 8080;
 
 pub const HOP_ADDR: &str = "hop";
 
@@ -36,6 +37,7 @@ pub type AuditFn = Box<dyn Fn(String) + Send + Sync>;
 pub struct Cluster {
     pub(crate) key: Vec<u8>,
     pub(crate) peers: Option<PeersFn>,
+    pub(crate) http_ports: BTreeMap<u64, u16>,
     hello: Box<dyn Fn(Hello) -> Vec<u8> + Send + Sync>,
     status: Box<dyn Fn() -> String + Send + Sync>,
     seen: Mutex<HashMap<u64, Instant>>,
@@ -66,6 +68,7 @@ impl Cluster {
         Cluster {
             key,
             peers: None,
+            http_ports: BTreeMap::new(),
             hello,
             status,
             seen: Mutex::default(),
@@ -111,6 +114,18 @@ impl Cluster {
     pub fn with_peers(mut self, peers: PeersFn) -> Cluster {
         self.peers = Some(peers);
         self
+    }
+
+    pub fn with_http_port(mut self, node: u64, port: u16) -> Cluster {
+        self.http_ports.insert(node, port);
+        self
+    }
+
+    pub(crate) fn http_port(&self, node: u64) -> u16 {
+        self.http_ports
+            .get(&node)
+            .copied()
+            .unwrap_or(DEFAULT_HTTP_PORT)
     }
 
     pub fn with_auth(mut self, auth: AuthFn) -> Cluster {
@@ -285,6 +300,21 @@ mod tests {
             cluster: None,
         };
         seal(b"0123456789abcdef0123456789abcdef", &hello).unwrap()
+    }
+
+    #[test]
+    fn a_cluster_reports_each_nodes_http_port() {
+        let cluster = Cluster::new(
+            b"0123456789abcdef0123456789abcdef".to_vec(),
+            Box::new(|_| Vec::new()),
+            Box::new(String::new),
+        );
+        assert_eq!(cluster.http_port(1), 8080);
+        assert_eq!(cluster.http_port(2), 8080);
+        assert_eq!(cluster.http_port(99), 8080);
+        let cluster = cluster.with_http_port(2, 9000);
+        assert_eq!(cluster.http_port(2), 9000);
+        assert_eq!(cluster.http_port(1), 8080);
     }
 
     #[test]

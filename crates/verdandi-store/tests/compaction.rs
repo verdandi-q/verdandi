@@ -588,7 +588,13 @@ fn compaction_merges_1000_sealed_files_of_4_kib_whatever_their_removable_ratio()
     let node = boot(&rt, &fs, &clock);
     compact(&rt, &node, &clock);
     let left = files(&fs);
-    assert_eq!(left.len(), 1, "{} files", left.len());
+    assert_eq!(cmp_files(&fs).len(), 1, "{} files", left.len());
+    assert_eq!(
+        left.iter().filter(|name| name.starts_with("pq-")).count(),
+        1_000,
+        "{} files",
+        left.len()
+    );
     let (_, handed) = take(&rt, &node, "g", "s");
     assert_eq!(handed.len(), 1_000);
     stop(&rt, node).expect("clean stop");

@@ -230,7 +230,9 @@ where
     measure(|| Ok(conn.query_row::<T, _, _>(sql, [], |row| row.get(0))?))
 }
 
-fn run_group(conn: &Connection, sql: &str) -> Result<(Vec<(String, f64)>, f64), Box<dyn Error>> {
+type Groups = (Vec<(String, f64)>, f64);
+
+fn run_group(conn: &Connection, sql: &str) -> Result<Groups, Box<dyn Error>> {
     measure(|| {
         let mut stmt = conn.prepare(sql)?;
         let mut rows = stmt.query([])?;

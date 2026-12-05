@@ -42,8 +42,8 @@ impl FilterError {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Op {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
     Eq,
     Ne,
     Lt,
@@ -53,8 +53,8 @@ enum Op {
     Contains,
 }
 
-#[derive(Clone, Debug)]
-enum Lit {
+#[derive(Clone, Debug, PartialEq)]
+pub enum Lit {
     Str(String),
     Int(i64),
     Float(f64),
@@ -67,6 +67,15 @@ enum Node {
     Or(Box<Node>, Box<Node>),
     And(Box<Node>, Box<Node>),
     Not(Box<Node>),
+    Const(bool),
+    Cmp { path: Vec<String>, op: Op, lit: Lit },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Expr {
+    Or(Box<Expr>, Box<Expr>),
+    And(Box<Expr>, Box<Expr>),
+    Not(Box<Expr>),
     Const(bool),
     Cmp { path: Vec<String>, op: Op, lit: Lit },
 }
@@ -115,6 +124,24 @@ impl Filter {
 
     pub fn definitely_false(&self, bounds: &dyn Bounds) -> bool {
         prune(&self.tree, bounds)
+    }
+
+    pub fn expr(&self) -> Expr {
+        view(&self.tree)
+    }
+}
+
+fn view(node: &Node) -> Expr {
+    match node {
+        Node::Or(a, b) => Expr::Or(Box::new(view(a)), Box::new(view(b))),
+        Node::And(a, b) => Expr::And(Box::new(view(a)), Box::new(view(b))),
+        Node::Not(a) => Expr::Not(Box::new(view(a))),
+        Node::Const(b) => Expr::Const(*b),
+        Node::Cmp { path, op, lit } => Expr::Cmp {
+            path: path.clone(),
+            op: *op,
+            lit: lit.clone(),
+        },
     }
 }
 
@@ -822,6 +849,35 @@ mod tests {
         assert_eq!(filter.clone(), filter);
         assert_eq!(Filter::parse("attempt = 2"), Filter::parse("attempt = 2"));
         assert_ne!(Filter::parse("attempt = 2"), Filter::parse("attempt = 2.0"));
+    }
+
+    #[test]
+    fn a_parsed_filter_exposes_its_tree() {
+        let filter = Filter::parse("value.a = 1 and (header.b ~ 'x' or not c = null)").unwrap();
+        let want = Expr::And(
+            Box::new(Expr::Cmp {
+                path: vec!["value".to_owned(), "a".to_owned()],
+                op: Op::Eq,
+                lit: Lit::Int(1),
+            }),
+            Box::new(Expr::Or(
+                Box::new(Expr::Cmp {
+                    path: vec!["header".to_owned(), "b".to_owned()],
+                    op: Op::Contains,
+                    lit: Lit::Str("x".to_owned()),
+                }),
+                Box::new(Expr::Not(Box::new(Expr::Cmp {
+                    path: vec!["c".to_owned()],
+                    op: Op::Eq,
+                    lit: Lit::Null,
+                }))),
+            )),
+        );
+        assert_eq!(filter.expr(), want);
+        assert!(matches!(
+            filter.expr(),
+            Expr::And(_, right) if matches!(&*right, Expr::Or(_, r) if matches!(&**r, Expr::Not(_)))
+        ));
     }
 
     #[derive(Clone)]

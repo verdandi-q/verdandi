@@ -132,6 +132,12 @@ fn need(method: &Method, path: &str, group: Option<&str>) -> Option<Need> {
     if path == "/whoami" {
         return get.then_some(Need::Token);
     }
+    if path == "/q" {
+        return get.then_some(Need::Token);
+    }
+    if path == "/graphql" {
+        return (*method == Method::POST).then_some(Need::Token);
+    }
     if path == "/tokens" {
         return matches!(*method, Method::GET | Method::POST)
             .then_some(Need::AnyOf(Permission::Tokens));
@@ -156,6 +162,12 @@ fn need(method: &Method, path: &str, group: Option<&str>) -> Option<Need> {
     }
     if path == "/s/_vd.status" {
         return get.then_some(Need::AnyOf(Permission::Nodes));
+    }
+    if let Some(stream) = path
+        .strip_prefix("/s/")
+        .and_then(|rest| rest.strip_suffix("/schema"))
+    {
+        return get.then_some(Need::On(Permission::Read, stream.to_owned()));
     }
     if let Some(stream) = path.strip_prefix("/s/") {
         return match *method {

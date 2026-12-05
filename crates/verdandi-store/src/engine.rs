@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ring::rand::{SecureRandom, SystemRandom};
@@ -21,7 +21,7 @@ use crate::block::{
     BLOCK_HEADER_LEN, BlockHeader, FILE_HEADER_LEN, FileHeader, FileKind, MAX_BLOCK, PAGE,
     SEGMENT_BYTES, align, decode_bytes, encode_block,
 };
-use crate::compaction::{Compactor, Job, Keep, Output, Report, Scanned};
+use crate::compaction::{Compactor, Input, Job, Keep, Output, Report, Scanned};
 use crate::fields::Fields;
 use crate::fs::{Fs, FsFile, FsStat};
 use crate::index::{self, Index, Location, ReadError, Run};
@@ -29,7 +29,7 @@ use crate::log::{
     self, Committed, Log, SealPoint, Written, fits, next_offset, seal_at, segment_file_name,
 };
 use crate::records::{self, Control, Damage, Message, Origin, RunEntry};
-use crate::recovery::{Warning, recover};
+use crate::recovery::{Warning, cmp_epoch, recover};
 use crate::retention::{FileInfo, Holding, RESCAN_MS, SWEEP_MS, carries, select};
 
 pub const IDLE_SEAL_MS: u64 = 30_000;
@@ -41,6 +41,7 @@ const COPY_CHUNK: usize = 4 << 20;
 pub const PRESSURE_HOLD_MS: u64 = 10_000;
 
 const TICK: Duration = Duration::from_millis(100);
+const SCRATCH: &str = "duckdb-scratch";
 const PRUNE_MS: u64 = 60_000;
 const RATE_MS: u64 = 60_000;
 pub const DRAIN_S: u64 = 60;
@@ -196,6 +197,7 @@ pub struct Candidates {
     pub runs: Vec<Location>,
     pub uncovered: Vec<SegmentId>,
     pub next: Option<(usize, Address)>,
+    pub tombstones: BTreeMap<String, MessageId>,
 }
 
 type Reply<T> = oneshot::Sender<Result<T, Error>>;
@@ -244,6 +246,11 @@ enum Command {
     },
     Cancel(WaiterId),
     Lead(BTreeSet<SegmentId>, u64),
+    Lease {
+        segments: BTreeSet<SegmentId>,
+        token: Arc<()>,
+        reply: Reply<()>,
+    },
     Open(BTreeSet<SegmentId>),
     Stored(BTreeSet<SegmentId>),
     Replay {
@@ -265,8 +272,10 @@ enum Command {
     },
     Damaged(Address, u64),
     Damage(Reply<(Vec<Damage>, Vec<Warning>)>),
+    Dirty(Reply<BTreeSet<SegmentId>>),
     Dropped(Reply<Vec<DeadCopy>>),
     Holding(Reply<Holding>),
+    Led(Reply<Option<BTreeSet<SegmentId>>>),
     Status(Reply<Status>),
     Compact(Reply<()>),
     AllStats(Reply<Vec<(String, GroupStats)>>),
@@ -305,6 +314,24 @@ enum Command {
     },
     Segments(Reply<Vec<SegmentId>>),
     Sealed(Reply<Vec<SegmentId>>),
+    Streams(Reply<Vec<String>>),
+    Schema {
+        stream: String,
+        reply: Reply<SchemaStats>,
+    },
+    Files {
+        stream: String,
+        reply: Reply<Vec<ParquetInfo>>,
+    },
+    Candidates {
+        streams: Vec<String>,
+        since_ms: u64,
+        until_ms: u64,
+        filter: Option<Filter>,
+        cursor: Option<(usize, Address)>,
+        batch: usize,
+        reply: Reply<Candidates>,
+    },
     Snapshot(Reply<Vec<u8>>),
     Close,
 }
@@ -321,16 +348,27 @@ pub struct Status {
     pub dropped: Vec<DeadCopy>,
 }
 
+pub struct Lease {
+    // allow: the token is held only for its strong count; it is never read
+    #[allow(dead_code)]
+    token: Arc<()>,
+}
+
 #[derive(Clone)]
 pub struct Handle {
     tx: mpsc::Sender<Command>,
     clock: Arc<dyn Clock>,
     applied: watch::Receiver<(u64, Vec<String>)>,
+    dir: PathBuf,
 }
 
 impl Handle {
     pub fn now_ms(&self) -> u64 {
         self.clock.now_ms()
+    }
+
+    pub fn data_dir(&self) -> PathBuf {
+        self.dir.clone()
     }
 
     async fn call<T>(&self, command: impl FnOnce(Reply<T>) -> Command) -> Result<T, Error> {
@@ -480,6 +518,18 @@ impl Handle {
             .map_err(|_| Error::Stopped)
     }
 
+    pub async fn lease(&self, segments: BTreeSet<SegmentId>) -> Result<Lease, Error> {
+        let token = Arc::new(());
+        let held = Arc::clone(&token);
+        self.call(move |reply| Command::Lease {
+            segments,
+            token: held,
+            reply,
+        })
+        .await?;
+        Ok(Lease { token })
+    }
+
     pub async fn open_foreign(&self, segments: BTreeSet<SegmentId>) -> Result<(), Error> {
         self.tx
             .send(Command::Open(segments))
@@ -496,6 +546,33 @@ impl Handle {
 
     pub async fn segments(&self) -> Result<Vec<SegmentId>, Error> {
         self.call(Command::Segments).await
+    }
+
+    pub async fn led(&self) -> Result<Option<BTreeSet<SegmentId>>, Error> {
+        self.call(Command::Led).await
+    }
+
+    pub async fn streams(&self) -> Result<Vec<String>, Error> {
+        self.call(Command::Streams).await
+    }
+
+    pub async fn schema_stats(&self, stream: impl Into<String>) -> Result<SchemaStats, Error> {
+        self.call(|reply| Command::Schema {
+            stream: stream.into(),
+            reply,
+        })
+        .await
+    }
+
+    pub async fn parquet_files(
+        &self,
+        stream: impl Into<String>,
+    ) -> Result<Vec<ParquetInfo>, Error> {
+        self.call(|reply| Command::Files {
+            stream: stream.into(),
+            reply,
+        })
+        .await
     }
 
     pub async fn sealed(&self) -> Result<Vec<SegmentId>, Error> {
@@ -555,6 +632,10 @@ impl Handle {
         self.call(Command::Damage).await
     }
 
+    pub async fn dirty(&self) -> Result<BTreeSet<SegmentId>, Error> {
+        self.call(Command::Dirty).await
+    }
+
     pub async fn dropped(&self) -> Result<Vec<DeadCopy>, Error> {
         self.call(Command::Dropped).await
     }
@@ -600,6 +681,27 @@ impl Handle {
 
     pub async fn issued(&self) -> Result<MessageId, Error> {
         self.call(Command::Issued).await
+    }
+
+    pub async fn candidates(
+        &self,
+        streams: Vec<String>,
+        since_ms: u64,
+        until_ms: u64,
+        filter: Option<Filter>,
+        cursor: Option<(usize, Address)>,
+        batch: usize,
+    ) -> Result<Candidates, Error> {
+        self.call(|reply| Command::Candidates {
+            streams,
+            since_ms,
+            until_ms,
+            filter,
+            cursor,
+            batch,
+            reply,
+        })
+        .await
     }
 
     pub fn applied(&self) -> watch::Receiver<(u64, Vec<String>)> {
@@ -662,6 +764,15 @@ fn group_name(group: &str) -> Result<(), Error> {
         .ok_or(Error::BadName)
 }
 
+fn current(stamp: Option<&str>, current: Option<MessageId>) -> bool {
+    let Some(current) = current else {
+        return true;
+    };
+    stamp
+        .and_then(|text| text.parse::<MessageId>().ok())
+        .is_some_and(|stamp| stamp >= current)
+}
+
 struct Kept {
     first: MessageId,
     count: u32,
@@ -717,6 +828,84 @@ struct Ticket {
     done: Done,
 }
 
+// allow: the parquet mapping is written in S6a and read from S6b
+#[allow(dead_code)]
+pub(crate) struct ParquetFile {
+    pub(crate) path: PathBuf,
+    pub(crate) epoch: u64,
+    pub(crate) stats: verdandi_query::writer::Stats,
+    pub(crate) fields: BTreeMap<String, String>,
+    pub(crate) kinds: BTreeMap<String, String>,
+    pub(crate) bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ParquetInfo {
+    pub segment: SegmentId,
+    pub path: PathBuf,
+    pub epoch: u64,
+    pub bytes: u64,
+    pub max_id: Option<MessageId>,
+    pub fields: BTreeMap<String, String>,
+    pub kinds: BTreeMap<String, String>,
+}
+
+impl Default for ParquetInfo {
+    fn default() -> Self {
+        Self {
+            segment: SegmentId {
+                incarnation: 0,
+                seq: 0,
+            },
+            path: PathBuf::new(),
+            epoch: 0,
+            bytes: 0,
+            max_id: None,
+            fields: BTreeMap::new(),
+            kinds: BTreeMap::new(),
+        }
+    }
+}
+
+fn parquet_name(name: &str) -> Option<(SegmentId, u64)> {
+    let rest = name.strip_prefix("pq-")?.strip_suffix(".parquet")?;
+    let (segment, epoch) = rest.rsplit_once('-')?;
+    if epoch.len() != 16 {
+        return None;
+    }
+    let epoch = u64::from_str_radix(epoch, 16).ok()?;
+    Some((segment.parse::<SegmentId>().ok()?, epoch))
+}
+
+fn clear_dir<F: Fs>(fs: &F, path: &Path) {
+    let Ok(entries) = fs.list(path) else {
+        return;
+    };
+    for entry in entries {
+        let child = path.join(entry);
+        if fs.list(&child).is_ok() {
+            clear_dir(fs, &child);
+        } else {
+            fs.remove(&child).ok();
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SchemaStats {
+    pub messages: u64,
+    pub as_of: Option<MessageId>,
+    pub leaves: BTreeMap<String, SchemaLeaf>,
+    pub covered: BTreeSet<SegmentId>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SchemaLeaf {
+    pub present: u64,
+    pub nulls: u64,
+    pub types: BTreeSet<String>,
+}
+
 pub struct Engine<F: Fs> {
     fs: F,
     dir: PathBuf,
@@ -744,6 +933,7 @@ pub struct Engine<F: Fs> {
     next_ticket: u64,
     leased: BTreeMap<Receipt, (u64, Leased)>,
     led: BTreeSet<SegmentId>,
+    led_seen: bool,
     awaits: BTreeMap<(String, Address), Vec<u64>>,
     waiters: BTreeMap<WaiterId, (String, oneshot::Sender<()>)>,
     replaying: BTreeMap<String, usize>,
@@ -772,6 +962,10 @@ pub struct Engine<F: Fs> {
     running: Vec<Reply<()>>,
     files: BTreeMap<PathBuf, FileInfo>,
     owner: BTreeMap<SegmentId, PathBuf>,
+    parquet: BTreeMap<SegmentId, ParquetFile>,
+    leases: BTreeMap<SegmentId, Vec<Weak<()>>>,
+    pending: BTreeMap<PathBuf, SegmentId>,
+    dirty: BTreeSet<SegmentId>,
     last_rescan: u64,
     last_sweep: u64,
     active: Option<SegmentId>,
@@ -1059,7 +1253,7 @@ fn header_get<'a>(
     })
 }
 
-pub(crate) fn message_document(
+pub fn message_document(
     id: MessageId,
     stream: &str,
     attempt: u32,
@@ -1196,6 +1390,7 @@ impl<F: Fs + Clone> Engine<F> {
             next_ticket: 0,
             leased: BTreeMap::new(),
             led: BTreeSet::new(),
+            led_seen: false,
             awaits: BTreeMap::new(),
             waiters: BTreeMap::new(),
             replaying: BTreeMap::new(),
@@ -1224,6 +1419,10 @@ impl<F: Fs + Clone> Engine<F> {
             running: Vec::new(),
             files,
             owner: winners,
+            parquet: BTreeMap::new(),
+            leases: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            dirty: BTreeSet::new(),
             last_rescan: clock.now_ms(),
             last_sweep: clock.now_ms(),
             active: None,
@@ -1237,6 +1436,8 @@ impl<F: Fs + Clone> Engine<F> {
             marks: [(clock.now_ms(), 0); 2],
             stopped: false,
         };
+        engine.recover_parquet();
+        engine.sweep_parquet();
         let fresh = engine.fresh_damage(&warnings, &fold.blocks);
         let mut seal_now = unsealed;
         match engine.record_damage(&fresh).await {
@@ -1272,14 +1473,114 @@ impl<F: Fs + Clone> Engine<F> {
                 info.sealed = true;
             }
         }
+        let dir = engine.dir.clone();
         Ok((
             engine,
             Handle {
                 tx,
                 clock,
                 applied: watched,
+                dir,
             },
         ))
+    }
+
+    fn recover_parquet(&mut self) {
+        let Ok(names) = self.fs.list(&self.dir) else {
+            return;
+        };
+        for name in names {
+            let Some((segment, epoch)) = parquet_name(&name) else {
+                continue;
+            };
+            let Some(owner) = self.owner.get(&segment).cloned() else {
+                continue;
+            };
+            let want = owner
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(cmp_epoch);
+            if want != Some(epoch) {
+                self.dirty.insert(segment);
+                continue;
+            }
+            if self.damage.iter().any(|damage| damage.segment == segment) {
+                self.dirty.insert(segment);
+                continue;
+            }
+            let path = self.dir.join(&name);
+            let opened = self
+                .fs
+                .open(&path)
+                .and_then(|file| file.size().map(|len| (file, len)));
+            let (file, len) = match opened {
+                Ok(pair) => pair,
+                Err(_) => {
+                    self.dirty.insert(segment);
+                    continue;
+                }
+            };
+            let meta = verdandi_query::meta::read(verdandi_query::meta::Source {
+                len,
+                read: Box::new(move |offset, buf| file.read_at(buf, offset)),
+            });
+            match meta {
+                Ok(meta) => {
+                    let stale = meta.stats.streams.iter().any(|(name, stats)| {
+                        let up_to = self.core.state().tombstone(name);
+                        !current(stats.tombstone.as_deref(), up_to)
+                    });
+                    if stale {
+                        self.dirty.insert(segment);
+                        continue;
+                    }
+                    self.parquet.insert(
+                        segment,
+                        ParquetFile {
+                            path,
+                            epoch,
+                            stats: meta.stats,
+                            fields: meta.fields,
+                            kinds: meta.kinds,
+                            bytes: len,
+                        },
+                    );
+                }
+                Err(_) => {
+                    self.dirty.insert(segment);
+                }
+            }
+        }
+        let missing: Vec<SegmentId> = self
+            .owner
+            .keys()
+            .filter(|segment| !self.parquet.contains_key(segment))
+            .copied()
+            .collect();
+        self.mark_dirty(missing);
+    }
+
+    fn sweep_parquet(&mut self) {
+        let Ok(names) = self.fs.list(&self.dir) else {
+            return;
+        };
+        for name in names {
+            if !name.starts_with("pq-") {
+                continue;
+            }
+            if name.ends_with(".tmp") {
+                self.fs.remove(&self.dir.join(name)).ok();
+            } else if name.ends_with(".parquet") {
+                let keep = self
+                    .parquet
+                    .values()
+                    .any(|file| file.path.file_name().is_some_and(|n| n == name.as_str()));
+                if !keep {
+                    self.fs.remove(&self.dir.join(name)).ok();
+                }
+            }
+        }
+        clear_dir(&self.fs, &self.dir.join(SCRATCH));
     }
 
     fn fresh_damage(
@@ -1334,6 +1635,11 @@ impl<F: Fs + Clone> Engine<F> {
             );
         }
         self.last_write = now;
+        for hit in fresh {
+            if self.dirty.insert(hit.segment) {
+                self.pass_due = true;
+            }
+        }
         self.damage.extend(fresh.iter().copied());
         Ok(())
     }
@@ -1511,11 +1817,17 @@ impl<F: Fs + Clone> Engine<F> {
                 let damage = self.damage.iter().copied().collect();
                 reply.send(Ok((damage, self.unmapped.clone()))).ok();
             }
+            Command::Dirty(reply) => {
+                reply.send(Ok(self.dirty.clone())).ok();
+            }
             Command::Dropped(reply) => {
                 reply.send(Ok(self.dropped.clone())).ok();
             }
             Command::Holding(reply) => {
                 reply.send(Ok(self.holding())).ok();
+            }
+            Command::Led(reply) => {
+                reply.send(Ok(self.led_seen.then(|| self.led.clone()))).ok();
             }
             Command::Status(reply) => {
                 reply.send(Ok(self.status())).ok();
@@ -1638,6 +1950,19 @@ impl<F: Fs + Clone> Engine<F> {
                 let actions = self.set_led(segments);
                 self.act(actions, None);
             }
+            Command::Lease {
+                segments,
+                token,
+                reply,
+            } => {
+                for segment in segments {
+                    self.leases
+                        .entry(segment)
+                        .or_default()
+                        .push(Arc::downgrade(&token));
+                }
+                reply.send(Ok(())).ok();
+            }
             Command::Open(segments) => {
                 let left: Vec<SegmentId> =
                     self.open_foreign.difference(&segments).copied().collect();
@@ -1652,6 +1977,34 @@ impl<F: Fs + Clone> Engine<F> {
             }
             Command::Segments(reply) => {
                 reply.send(Ok(self.owner.keys().copied().collect())).ok();
+            }
+            Command::Streams(reply) => {
+                let streams = self
+                    .core
+                    .state()
+                    .stream_names()
+                    .map(str::to_owned)
+                    .collect();
+                reply.send(Ok(streams)).ok();
+            }
+            Command::Schema { stream, reply } => {
+                reply.send(Ok(self.schema_stats(&stream))).ok();
+            }
+            Command::Files { stream, reply } => {
+                reply.send(Ok(self.parquet_files(&stream))).ok();
+            }
+            Command::Candidates {
+                streams,
+                since_ms,
+                until_ms,
+                filter,
+                cursor,
+                batch,
+                reply,
+            } => {
+                let result =
+                    self.candidates_now(streams, since_ms, until_ms, filter, cursor, batch);
+                reply.send(result).ok();
             }
             Command::Sealed(reply) => {
                 let sealed = self
@@ -1901,6 +2254,11 @@ impl<F: Fs + Clone> Engine<F> {
         let mut actions = Vec::new();
         let mut streams = Vec::new();
         for (_, start, run, record, commit_ms) in fold.runs {
+            match &record {
+                Record::Tombstone { stream, .. } => self.dirty_stream(stream),
+                Record::Forget { group, .. } => self.dirty_group(group),
+                _ => {}
+            }
             self.index.add(segment, Arc::clone(&file));
             streams.push(run.stream.clone());
             self.index.insert(start, run);
@@ -2170,12 +2528,30 @@ impl<F: Fs + Clone> Engine<F> {
         cursor: Option<(usize, Address)>,
         batch: usize,
     ) -> Result<Candidates, Error> {
+        self.candidates_now(streams, since_ms, until_ms, filter, cursor, batch)
+    }
+
+    fn candidates_now(
+        &self,
+        streams: Vec<String>,
+        since_ms: u64,
+        until_ms: u64,
+        filter: Option<Filter>,
+        cursor: Option<(usize, Address)>,
+        batch: usize,
+    ) -> Result<Candidates, Error> {
         for stream in &streams {
             names::valid_name(stream)
                 .then_some(())
                 .ok_or(Error::BadName)?;
         }
         let state = self.core.state();
+        let mut tombstones = BTreeMap::new();
+        for stream in &streams {
+            if let Some(up_to) = state.tombstone(stream) {
+                tombstones.insert(stream.clone(), up_to);
+            }
+        }
         let mut runs = Vec::new();
         let mut uncovered = BTreeSet::new();
         let mut stop = None;
@@ -2247,6 +2623,7 @@ impl<F: Fs + Clone> Engine<F> {
             runs,
             uncovered: uncovered.into_iter().collect(),
             next: if more { stop } else { None },
+            tombstones,
         })
     }
 
@@ -2650,6 +3027,11 @@ impl<F: Fs + Clone> Engine<F> {
     }
 
     fn push_damage(&mut self, damage: Vec<Damage>, ticket: Option<u64>) {
+        for hit in &damage {
+            if self.dirty.insert(hit.segment) {
+                self.pass_due = true;
+            }
+        }
         for _ in 0..2 {
             self.queue.push_back(Pending::new());
             self.push(
@@ -2865,6 +3247,11 @@ impl<F: Fs + Clone> Engine<F> {
                     if let Record::Generation { group, .. } = &record {
                         self.replayed(group);
                     }
+                    match &record {
+                        Record::Tombstone { stream, .. } => self.dirty_stream(stream),
+                        Record::Forget { group, .. } => self.dirty_group(group),
+                        _ => {}
+                    }
                     actions.extend(self.core.apply(record, landing.commit_ms));
                     if let Some(key) = settled {
                         self.resolve_await(key, &Ok(()));
@@ -2895,6 +3282,7 @@ impl<F: Fs + Clone> Engine<F> {
                 }
                 Control::Damage(damage) => {
                     self.damage.insert(damage);
+                    self.mark_dirty(vec![damage.segment]);
                 }
             }
         }
@@ -3013,10 +3401,49 @@ impl<F: Fs + Clone> Engine<F> {
         self.act(actions, None);
     }
 
+    fn leased(&self, segment: SegmentId) -> bool {
+        self.leases
+            .get(&segment)
+            .is_some_and(|weak| weak.iter().any(|weak| weak.strong_count() > 0))
+    }
+
+    fn retire(&mut self, segment: SegmentId, path: PathBuf) {
+        if self.leased(segment) {
+            self.pending.insert(path, segment);
+        } else {
+            self.fs.remove(&path).ok();
+        }
+    }
+
+    fn retry_pending(&mut self) {
+        self.leases.retain(|_, weak| {
+            weak.retain(|weak| weak.strong_count() > 0);
+            !weak.is_empty()
+        });
+        let done: Vec<PathBuf> = self
+            .pending
+            .iter()
+            .filter(|(_, segment)| !self.leased(**segment))
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in done {
+            self.fs.remove(&path).ok();
+            self.pending.remove(&path);
+        }
+    }
+
     fn set_led(&mut self, segments: BTreeSet<SegmentId>) -> Vec<Action> {
+        let changed = !self.led_seen || self.led != segments;
+        self.led_seen = true;
+        if changed {
+            self.pass_due = true;
+        }
         let lost: Vec<SegmentId> = self.led.difference(&segments).copied().collect();
         self.led = segments.clone();
         for segment in lost {
+            if let Some(file) = self.parquet.remove(&segment) {
+                self.retire(segment, file.path);
+            }
             for leased in self.leased.values_mut() {
                 leased.1.retain(|_, (at, _)| at.segment != segment);
             }
@@ -3124,6 +3551,7 @@ impl<F: Fs + Clone> Engine<F> {
     }
 
     fn pass(&mut self) {
+        self.retry_pending();
         if !self.pass_due
             || self.compacting
             || self.stopped
@@ -3144,6 +3572,15 @@ impl<F: Fs + Clone> Engine<F> {
             self.last_sweep = now;
         }
         let aged = sweep.then(|| now.saturating_sub(SWEEP_MS));
+        let build: BTreeSet<SegmentId> = if self.led_seen {
+            self.owner
+                .keys()
+                .filter(|segment| self.led.contains(segment))
+                .copied()
+                .collect()
+        } else {
+            self.owner.keys().copied().collect()
+        };
         let mut inputs = select(
             &self.files,
             &self.owner,
@@ -3156,12 +3593,95 @@ impl<F: Fs + Clone> Engine<F> {
         if let Some(stored) = &self.stored {
             inputs.retain(|i| i.segments.is_subset(stored));
         }
+        let mut copies: BTreeMap<SegmentId, usize> = BTreeMap::new();
+        for info in self.files.values() {
+            for segment in &info.segments {
+                *copies.entry(*segment).or_default() += 1;
+            }
+        }
+        let mut seen: BTreeSet<PathBuf> = inputs.iter().map(|input| input.path.clone()).collect();
+        let mut forced = Vec::new();
+        for segment in self.dirty.clone() {
+            if !build.contains(&segment) {
+                continue;
+            }
+            let Some(path) = self.owner.get(&segment).cloned() else {
+                self.dirty.remove(&segment);
+                continue;
+            };
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let Some(info) = self.files.get(&path) else {
+                continue;
+            };
+            if !info.sealed {
+                continue;
+            }
+            let segments: BTreeSet<SegmentId> = self
+                .owner
+                .iter()
+                .filter(|(_, owner)| **owner == path)
+                .map(|(segment, _)| *segment)
+                .collect();
+            let pinned = segments
+                .iter()
+                .filter(|segment| copies.get(segment).is_some_and(|n| *n > 1))
+                .copied()
+                .collect();
+            forced.push(Input {
+                path,
+                segments,
+                pinned,
+                recheck: false,
+                force: true,
+            });
+        }
+        if self.led_seen {
+            for segment in &build {
+                if self.parquet.contains_key(segment) || self.dirty.contains(segment) {
+                    continue;
+                }
+                let Some(path) = self.owner.get(segment).cloned() else {
+                    continue;
+                };
+                if seen.contains(&path) {
+                    continue;
+                }
+                let Some(info) = self.files.get(&path) else {
+                    continue;
+                };
+                if !info.sealed || self.run_bytes(*segment) == 0 {
+                    continue;
+                }
+                seen.insert(path.clone());
+                let segments: BTreeSet<SegmentId> = self
+                    .owner
+                    .iter()
+                    .filter(|(_, owner)| **owner == path)
+                    .map(|(segment, _)| *segment)
+                    .collect();
+                let pinned = segments
+                    .iter()
+                    .filter(|segment| copies.get(segment).is_some_and(|n| *n > 1))
+                    .copied()
+                    .collect();
+                forced.push(Input {
+                    path,
+                    segments,
+                    pinned,
+                    recheck: false,
+                    force: true,
+                });
+            }
+        }
+        inputs.extend(forced);
         let result = if inputs.is_empty() {
             Ok(())
         } else if self
             .compactor
             .as_ref()
-            .is_some_and(|c| c.send(Job { inputs }))
+            .is_some_and(|c| c.send(Job { inputs, build }))
         {
             self.compacting = true;
             self.running = waiting;
@@ -3242,8 +3762,54 @@ impl<F: Fs + Clone> Engine<F> {
                     .into_iter()
                     .filter(|c| carries(&self.core, c, block.commit_ms, now, &is_gone))
                     .collect(),
+                tombstones: block
+                    .streams
+                    .iter()
+                    .filter_map(|stream| {
+                        self.core
+                            .state()
+                            .tombstone(stream)
+                            .map(|id| (stream.clone(), id))
+                    })
+                    .collect(),
             })
             .collect()
+    }
+
+    fn dirty_stream(&mut self, stream: &str) {
+        let origin = names::origin(stream);
+        let hot: Vec<SegmentId> = self
+            .parquet
+            .iter()
+            .filter(|(_, file)| {
+                file.stats.streams.contains_key(stream) || file.stats.streams.contains_key(origin)
+            })
+            .map(|(segment, _)| *segment)
+            .collect();
+        self.mark_dirty(hot);
+    }
+
+    fn dirty_group(&mut self, group: &str) {
+        let hot: Vec<SegmentId> = self
+            .parquet
+            .iter()
+            .filter(|(_, file)| {
+                file.stats
+                    .streams
+                    .keys()
+                    .any(|stream| names::dead_stream(names::origin(stream), group) == *stream)
+            })
+            .map(|(segment, _)| *segment)
+            .collect();
+        self.mark_dirty(hot);
+    }
+
+    fn mark_dirty(&mut self, hot: Vec<SegmentId>) {
+        if hot.is_empty() {
+            return;
+        }
+        self.dirty.extend(hot);
+        self.pass_due = true;
     }
 
     fn installed(&mut self, output: Output) {
@@ -3286,11 +3852,19 @@ impl<F: Fs + Clone> Engine<F> {
             self.index.replace(segment, Arc::clone(&output.file), runs);
             self.owner.insert(segment, output.path.clone());
         }
-        for ((segment, stream), entry) in output.fields {
-            self.fields.insert(segment, stream, entry);
+        let parquet = output.parquet;
+        let new_paths: BTreeMap<SegmentId, &Path> = parquet
+            .iter()
+            .map(|(segment, path, _, _)| (*segment, path.as_path()))
+            .collect();
+        for segment in &held {
+            let Some(old) = self.parquet.remove(segment) else {
+                continue;
+            };
+            if new_paths.get(segment).copied() != Some(old.path.as_path()) {
+                self.retire(*segment, old.path);
+            }
         }
-        self.evict_fields(FIELD_BYTES as usize);
-        self.written += output.written;
         let info = FileInfo {
             len: output.len,
             bodies: output.bodies,
@@ -3301,6 +3875,30 @@ impl<F: Fs + Clone> Engine<F> {
             segments: held,
         };
         self.files.insert(output.path, info);
+        for ((segment, stream), entry) in output.fields {
+            self.fields.insert(segment, stream, entry);
+        }
+        for (segment, path, epoch, written) in parquet {
+            let bytes = self
+                .fs
+                .open(&path)
+                .and_then(|file| file.size())
+                .unwrap_or(0);
+            self.parquet.insert(
+                segment,
+                ParquetFile {
+                    path,
+                    epoch,
+                    stats: written.stats,
+                    fields: written.fields,
+                    kinds: written.kinds,
+                    bytes,
+                },
+            );
+            self.dirty.remove(&segment);
+        }
+        self.evict_fields(FIELD_BYTES as usize);
+        self.written += output.written;
         self.changes += 1;
     }
 
@@ -3318,6 +3916,10 @@ impl<F: Fs + Clone> Engine<F> {
     fn deleted(&mut self, path: &Path, lost: &[SegmentId]) {
         self.files.remove(path);
         for segment in lost {
+            if let Some(file) = self.parquet.remove(segment) {
+                self.retire(*segment, file.path);
+            }
+            self.dirty.remove(segment);
             if self.owner.get(segment).is_some_and(|p| p == path) {
                 self.owner.remove(segment);
                 self.index.drop_segment(*segment);
@@ -3365,6 +3967,9 @@ impl<F: Fs + Clone> Engine<F> {
                     start: range.start,
                     end: range.end,
                 };
+                if self.dirty.insert(segment) {
+                    self.pass_due = true;
+                }
                 if !self.damage.contains(&damage) {
                     self.push_damage(vec![damage], Some(ticket));
                 }
@@ -3377,6 +3982,72 @@ impl<F: Fs + Clone> Engine<F> {
         let mut stats = self.core.group_stats(group, self.clock.now_ms())?;
         stats.settled_60s = self.acks_in_window(group);
         Some(stats)
+    }
+
+    fn schema_stats(&self, stream: &str) -> SchemaStats {
+        let up_to = self.core.state().tombstone(stream);
+        let mut stats = SchemaStats::default();
+        for (segment, file) in &self.parquet {
+            if self.dirty.contains(segment) {
+                continue;
+            }
+            let Some(stream_stats) = file.stats.streams.get(stream) else {
+                stats.covered.insert(*segment);
+                continue;
+            };
+            if !current(stream_stats.tombstone.as_deref(), up_to) {
+                continue;
+            }
+            stats.covered.insert(*segment);
+            stats.messages += stream_stats.messages;
+            let max = stream_stats
+                .max_id
+                .as_deref()
+                .and_then(|text| text.parse::<MessageId>().ok());
+            stats.as_of = stats.as_of.max(max);
+            for (path, leaf) in &stream_stats.leaves {
+                let merged = stats.leaves.entry(path.clone()).or_default();
+                merged.present += leaf.present;
+                merged.nulls += leaf.nulls;
+                merged
+                    .types
+                    .extend(leaf.types.iter().map(|name| (*name).to_owned()));
+            }
+        }
+        stats
+    }
+
+    fn parquet_files(&self, stream: &str) -> Vec<ParquetInfo> {
+        let up_to = self.core.state().tombstone(stream);
+        let mut files = Vec::new();
+        for (segment, file) in &self.parquet {
+            if self.dirty.contains(segment) {
+                continue;
+            }
+            let Some(stream_stats) = file.stats.streams.get(stream) else {
+                continue;
+            };
+            if !current(stream_stats.tombstone.as_deref(), up_to) {
+                continue;
+            }
+            let max_id = stream_stats
+                .max_id
+                .as_deref()
+                .and_then(|text| text.parse::<MessageId>().ok());
+            if self.fs.open(&file.path).is_err() {
+                continue;
+            }
+            files.push(ParquetInfo {
+                segment: *segment,
+                path: file.path.clone(),
+                epoch: file.epoch,
+                bytes: file.bytes,
+                max_id,
+                fields: file.fields.clone(),
+                kinds: file.kinds.clone(),
+            });
+        }
+        files
     }
 
     fn status(&self) -> Status {
@@ -3458,6 +4129,7 @@ impl<F: Fs + Clone> Engine<F> {
     }
 
     fn tick(&mut self) {
+        self.retry_pending();
         let now = self.clock.now_ms();
         if self.last_tick != Some(now) {
             self.last_tick = Some(now);
@@ -3628,6 +4300,7 @@ mod tests {
     use super::*;
     use crate::fs::RealFs;
     use verdandi_core::bounds::Kind;
+    use verdandi_query::writer::{LeafStats, Row, Stats, StreamStats, Written, write};
 
     #[test]
     fn a_waiter_whose_request_has_gone_is_removed_at_the_next_tick() {
@@ -3799,6 +4472,54 @@ mod tests {
     ) -> Result<(), Error> {
         drop(handle);
         rt.block_on(task).expect("engine task")
+    }
+
+    #[test]
+    fn a_fresh_engine_has_not_been_told_what_it_leads() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let rt = runtime();
+        let (handle, task) = boot(&rt, tmp.path(), &TestClock::new(1_000));
+        let led = rt.block_on(handle.led()).expect("led");
+        assert!(
+            led.is_none(),
+            "a fresh engine was already told what it leads"
+        );
+        stop(&rt, handle, task).expect("clean stop");
+    }
+
+    #[test]
+    fn a_lead_exposes_the_led_set() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let rt = runtime();
+        let (handle, task) = boot(&rt, tmp.path(), &TestClock::new(1_000));
+        let segment = SegmentId {
+            incarnation: 1,
+            seq: 1,
+        };
+        let set = BTreeSet::from([segment]);
+        rt.block_on(handle.lead(set.clone(), u64::MAX))
+            .expect("lead");
+        let led = rt.block_on(handle.led()).expect("led");
+        assert_eq!(led, Some(set), "the led set does not match the Lead");
+        stop(&rt, handle, task).expect("clean stop");
+    }
+
+    #[test]
+    fn an_empty_lead_means_lead_nothing() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let rt = runtime();
+        let (handle, task) = boot(&rt, tmp.path(), &TestClock::new(1_000));
+        rt.block_on(handle.lead(BTreeSet::new(), u64::MAX))
+            .expect("lead");
+        let led = rt.block_on(handle.led()).expect("led");
+        assert_eq!(led, Some(BTreeSet::new()), "an empty Lead still leads all");
+        stop(&rt, handle, task).expect("clean stop");
     }
 
     fn take(group: &str, selector: &str, limit: usize) -> Take {
@@ -4258,8 +4979,17 @@ mod tests {
                 PAGE,
             )],
             fields: BTreeMap::from([((segment, stream), entry)]),
+            parquet: vec![(
+                segment,
+                tmp.path().join("pq-1-7.parquet"),
+                7,
+                written(Stats::default()),
+            )],
         };
         engine.installed(output);
+        let parquet = engine.parquet.get(&segment).expect("parquet");
+        assert_eq!(parquet.path, tmp.path().join("pq-1-7.parquet"));
+        assert_eq!(parquet.epoch, 7);
         let fields = engine.fields.get(segment, "s").expect("entry");
         assert_eq!(fields.covered_to, 1);
         assert_eq!(
@@ -4270,6 +5000,655 @@ mod tests {
                 max: Scalar::Int(9)
             }
         );
+    }
+
+    #[test]
+    fn a_rewrite_without_a_parquet_file_drops_the_old_mapping() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (_rt, mut engine) = opened(tmp.path());
+        let segment = SegmentId {
+            incarnation: 1,
+            seq: 7,
+        };
+        let old_path = tmp.path().join("pq-1-7-0000000000000001.parquet");
+        std::fs::write(&old_path, b"old").expect("write old parquet");
+        engine.parquet.insert(
+            segment,
+            ParquetFile {
+                path: old_path.clone(),
+                epoch: 1,
+                stats: Stats::default(),
+                fields: BTreeMap::new(),
+                kinds: BTreeMap::new(),
+                bytes: 0,
+            },
+        );
+        let path = tmp.path().join("cmp-0000000000000002.vdl");
+        let file: Arc<dyn FsFile> = Arc::new(RealFs.create(&path).expect("create"));
+        engine.installed(Output {
+            path,
+            file,
+            len: 0,
+            bodies: 0,
+            carried: 0,
+            written: 0,
+            first_ms: 0,
+            segments: vec![segment],
+            runs: Vec::new(),
+            fields: BTreeMap::new(),
+            parquet: Vec::new(),
+        });
+        assert!(!engine.parquet.contains_key(&segment));
+        assert!(!old_path.exists());
+    }
+
+    #[test]
+    fn a_rewrite_with_a_new_parquet_file_replaces_the_mapping() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (_rt, mut engine) = opened(tmp.path());
+        let segment = SegmentId {
+            incarnation: 1,
+            seq: 7,
+        };
+        let old_path = tmp.path().join("pq-1-7-0000000000000001.parquet");
+        let new_path = tmp.path().join("pq-1-7-0000000000000002.parquet");
+        std::fs::write(&old_path, b"old").expect("write old parquet");
+        std::fs::write(&new_path, b"new").expect("write new parquet");
+        engine.parquet.insert(
+            segment,
+            ParquetFile {
+                path: old_path.clone(),
+                epoch: 1,
+                stats: Stats::default(),
+                fields: BTreeMap::new(),
+                kinds: BTreeMap::new(),
+                bytes: 0,
+            },
+        );
+        let path = tmp.path().join("cmp-0000000000000002.vdl");
+        let file: Arc<dyn FsFile> = Arc::new(RealFs.create(&path).expect("create"));
+        engine.installed(Output {
+            path,
+            file,
+            len: 0,
+            bodies: 0,
+            carried: 0,
+            written: 0,
+            first_ms: 0,
+            segments: vec![segment],
+            runs: Vec::new(),
+            fields: BTreeMap::new(),
+            parquet: vec![(segment, new_path.clone(), 2, written(Stats::default()))],
+        });
+        let held = engine.parquet.get(&segment).expect("parquet");
+        assert_eq!(held.path, new_path);
+        assert_eq!(held.epoch, 2);
+        assert!(!old_path.exists());
+        assert!(new_path.exists());
+    }
+
+    fn stats_for(
+        stream: &str,
+        messages: u64,
+        max_id: Option<MessageId>,
+        tombstone: Option<MessageId>,
+    ) -> Stats {
+        Stats {
+            streams: BTreeMap::from([(
+                stream.to_owned(),
+                StreamStats {
+                    messages,
+                    leaves: BTreeMap::from([(
+                        "value.n".to_owned(),
+                        LeafStats {
+                            present: messages,
+                            nulls: 0,
+                            types: vec!["number".to_owned()],
+                        },
+                    )]),
+                    max_id: max_id.map(|id| id.to_string()),
+                    tombstone: tombstone.map(|id| id.to_string()),
+                },
+            )]),
+        }
+    }
+
+    fn written(stats: Stats) -> Written {
+        Written {
+            stats,
+            fields: BTreeMap::new(),
+            kinds: BTreeMap::new(),
+        }
+    }
+
+    fn install_written(
+        engine: &mut Engine<RealFs>,
+        dir: &Path,
+        segment: SegmentId,
+        written: Written,
+    ) -> PathBuf {
+        let path = dir.join(format!("pq-listing-{segment}.parquet"));
+        std::fs::write(&path, b"abcde").expect("write parquet");
+        let file: Arc<dyn FsFile> = Arc::new(RealFs.open(&path).expect("open"));
+        engine.installed(Output {
+            path: dir.join("cmp-listing.vdl"),
+            file,
+            len: 0,
+            bodies: 0,
+            carried: 0,
+            written: 0,
+            first_ms: 0,
+            segments: Vec::new(),
+            runs: Vec::new(),
+            fields: BTreeMap::new(),
+            parquet: vec![(segment, path.clone(), 7, written)],
+        });
+        path
+    }
+
+    fn install_stats(engine: &mut Engine<RealFs>, dir: &Path, segment: SegmentId, stats: Stats) {
+        let path = dir.join("cmp-stats.vdl");
+        let file: Arc<dyn FsFile> = Arc::new(RealFs.create(&path).expect("create"));
+        engine.installed(Output {
+            path,
+            file,
+            len: 0,
+            bodies: 0,
+            carried: 0,
+            written: 0,
+            first_ms: 0,
+            segments: Vec::new(),
+            runs: Vec::new(),
+            fields: BTreeMap::new(),
+            parquet: vec![(segment, dir.join("pq-stats.parquet"), 1, written(stats))],
+        });
+    }
+
+    fn parquet_peer(dir: &Path, segment: SegmentId, epoch: u64) -> PathBuf {
+        let text = segment.to_string();
+        let rows = [Row {
+            id: "000000001000-0000000000000009-0000",
+            segment: &text,
+            stream: "s",
+            at_ms: 1_000,
+            headers: &[],
+            value: b"{\"n\":5}",
+        }];
+        let mut bytes = Vec::new();
+        write(&mut bytes, &rows, epoch, &BTreeMap::new()).expect("write parquet");
+        let path = dir.join(format!("pq-{segment}-{epoch:016x}.parquet"));
+        let file = RealFs.create(&path).expect("create parquet");
+        file.write_at(&bytes, 0).expect("write parquet");
+        file.sync_data().expect("sync parquet");
+        path
+    }
+
+    fn own_segment(
+        engine: &mut Engine<RealFs>,
+        dir: &Path,
+        segment: SegmentId,
+        epoch: u64,
+    ) -> PathBuf {
+        let path = dir.join(format!("cmp-{epoch:016x}.vdl"));
+        RealFs.create(&path).expect("create cmp");
+        engine.owner.insert(segment, path.clone());
+        engine.files.insert(
+            path.clone(),
+            FileInfo {
+                len: 64,
+                bodies: 0,
+                carried: 0,
+                first_ms: 0,
+                controls: false,
+                sealed: true,
+                segments: BTreeSet::from([segment]),
+            },
+        );
+        path
+    }
+
+    #[test]
+    fn recover_reads_a_real_parquet_file() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (_rt, mut engine) = opened(tmp.path());
+        let segment = SegmentId {
+            incarnation: 1,
+            seq: 7,
+        };
+        let epoch = 8;
+        own_segment(&mut engine, tmp.path(), segment, epoch);
+        let path = parquet_peer(tmp.path(), segment, epoch);
+        engine.recover_parquet();
+        let held = engine.parquet.get(&segment).expect("parquet");
+        assert_eq!(held.path, path);
+        assert_eq!(held.epoch, epoch);
+        assert_eq!(
+            held.stats.streams.get("s").map(|stream| stream.messages),
+            Some(1)
+        );
+        assert!(engine.dirty.is_empty());
+    }
+
+    #[test]
+    fn a_recovered_damage_is_dirty_and_not_mapped() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (_rt, mut engine) = opened(tmp.path());
+        let segment = SegmentId {
+            incarnation: 1,
+            seq: 7,
+        };
+        let epoch = 8;
+        own_segment(&mut engine, tmp.path(), segment, epoch);
+        parquet_peer(tmp.path(), segment, epoch);
+        engine.damage.insert(Damage {
+            segment,
+            start: 0,
+            end: 64,
+        });
+        engine.recover_parquet();
+        assert!(!engine.parquet.contains_key(&segment));
+        assert!(engine.dirty.contains(&segment));
+    }
+
+    #[test]
+    fn a_parquet_file_with_a_stale_epoch_is_dirty_and_not_mapped() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (_rt, mut engine) = opened(tmp.path());
+        let segment = SegmentId {
+            incarnation: 1,
+            seq: 7,
+        };
+        own_segment(&mut engine, tmp.path(), segment, 5);
+        parquet_peer(tmp.path(), segment, 9);
+        engine.recover_parquet();
+        assert!(!engine.parquet.contains_key(&segment));
+        assert!(engine.dirty.contains(&segment));
+    }
+
+    #[test]
+    fn a_missing_parquet_file_makes_the_segment_dirty() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (_rt, mut engine) = opened(tmp.path());
+        let segment = SegmentId {
+            incarnation: 1,
+            seq: 7,
+        };
+        own_segment(&mut engine, tmp.path(), segment, 5);
+        engine.recover_parquet();
+        assert!(!engine.parquet.contains_key(&segment));
+        assert!(engine.dirty.contains(&segment));
+    }
+
+    #[test]
+    fn a_stale_parquet_file_is_removed_at_open() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (_rt, mut engine) = opened(tmp.path());
+        let segment = SegmentId {
+            incarnation: 1,
+            seq: 7,
+        };
+        let epoch = 8;
+        own_segment(&mut engine, tmp.path(), segment, epoch);
+        let valid = parquet_peer(tmp.path(), segment, epoch);
+        let stale = parquet_peer(tmp.path(), segment, epoch + 1);
+        let temp = tmp.path().join(format!("pq-{segment}-{epoch:016x}.tmp"));
+        RealFs.create(&temp).expect("create tmp");
+        engine.recover_parquet();
+        engine.sweep_parquet();
+        assert!(valid.exists(), "the valid parquet file is gone");
+        assert!(!stale.exists(), "the stale parquet file stays");
+        assert!(!temp.exists(), "the temp file stays");
+    }
+
+    #[test]
+    fn a_parquet_file_for_a_segment_the_node_does_not_own_is_removed() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (_rt, mut engine) = opened(tmp.path());
+        let segment = SegmentId {
+            incarnation: 1,
+            seq: 9,
+        };
+        let path = parquet_peer(tmp.path(), segment, 3);
+        engine.recover_parquet();
+        engine.sweep_parquet();
+        assert!(!path.exists(), "the orphan parquet file stays");
+    }
+
+    #[test]
+    fn the_duckdb_scratch_is_cleared_at_open() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (_rt, mut engine) = opened(tmp.path());
+        let root = tmp.path().join("duckdb-scratch");
+        std::fs::create_dir_all(root.join("sub")).expect("scratch dirs");
+        std::fs::write(root.join("a.tmp"), b"a").expect("a");
+        std::fs::write(root.join("sub").join("b.tmp"), b"b").expect("b");
+        engine.sweep_parquet();
+        assert!(!root.join("a.tmp").exists(), "the scratch file stays");
+        assert!(
+            !root.join("sub").join("b.tmp").exists(),
+            "the nested scratch file stays"
+        );
+    }
+
+    #[test]
+    fn a_tombstone_marks_the_stream_segments_dirty() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (_rt, mut engine) = opened(tmp.path());
+        let segment = SegmentId {
+            incarnation: 1,
+            seq: 7,
+        };
+        engine.parquet.insert(
+            segment,
+            ParquetFile {
+                path: tmp.path().join("pq-1-7.parquet"),
+                epoch: 1,
+                stats: stats_for("s", 2, None, None),
+                fields: BTreeMap::new(),
+                kinds: BTreeMap::new(),
+                bytes: 0,
+            },
+        );
+        engine.pass_due = false;
+        engine.dirty_stream("s");
+        assert!(engine.dirty.contains(&segment));
+        assert!(engine.pass_due);
+        assert!(engine.schema_stats("s").covered.is_empty());
+    }
+
+    #[test]
+    fn a_deleted_input_drops_the_parquet_mapping() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (_rt, mut engine) = opened(tmp.path());
+        let segment = SegmentId {
+            incarnation: 1,
+            seq: 7,
+        };
+        let path = tmp.path().join("cmp-0000000000000001.vdl");
+        engine.parquet.insert(
+            segment,
+            ParquetFile {
+                path: tmp.path().join("pq-1-7.parquet"),
+                epoch: 1,
+                stats: stats_for("s", 2, None, None),
+                fields: BTreeMap::new(),
+                kinds: BTreeMap::new(),
+                bytes: 0,
+            },
+        );
+        engine.dirty.insert(segment);
+        engine.deleted(&path, &[segment]);
+        assert!(!engine.parquet.contains_key(&segment));
+        assert!(!engine.dirty.contains(&segment));
+    }
+
+    #[test]
+    fn a_leased_segment_is_unlinked_on_release() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (_rt, mut engine) = opened(tmp.path());
+        let segment = SegmentId {
+            incarnation: 1,
+            seq: 7,
+        };
+        let epoch = 8;
+        let path = parquet_peer(tmp.path(), segment, epoch);
+        let cmp = own_segment(&mut engine, tmp.path(), segment, epoch);
+        engine.parquet.insert(
+            segment,
+            ParquetFile {
+                path: path.clone(),
+                epoch,
+                stats: Stats::default(),
+                fields: BTreeMap::new(),
+                kinds: BTreeMap::new(),
+                bytes: 0,
+            },
+        );
+        let token = Arc::new(());
+        engine
+            .leases
+            .entry(segment)
+            .or_default()
+            .push(Arc::downgrade(&token));
+        engine.deleted(&cmp, &[segment]);
+        assert!(path.exists(), "the leased parquet file is gone");
+        assert!(
+            engine.pending.contains_key(&path),
+            "the path is not pending"
+        );
+        drop(token);
+        engine.retry_pending();
+        assert!(!path.exists(), "the released parquet file stays");
+        assert!(engine.pending.is_empty(), "the pending path stays");
+    }
+
+    #[test]
+    fn two_leases_keep_the_file_until_both_drop() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (_rt, mut engine) = opened(tmp.path());
+        let segment = SegmentId {
+            incarnation: 1,
+            seq: 7,
+        };
+        let epoch = 8;
+        let path = parquet_peer(tmp.path(), segment, epoch);
+        let cmp = own_segment(&mut engine, tmp.path(), segment, epoch);
+        engine.parquet.insert(
+            segment,
+            ParquetFile {
+                path: path.clone(),
+                epoch,
+                stats: Stats::default(),
+                fields: BTreeMap::new(),
+                kinds: BTreeMap::new(),
+                bytes: 0,
+            },
+        );
+        let first = Arc::new(());
+        let second = Arc::new(());
+        engine
+            .leases
+            .entry(segment)
+            .or_default()
+            .extend([Arc::downgrade(&first), Arc::downgrade(&second)]);
+        engine.deleted(&cmp, &[segment]);
+        assert!(path.exists(), "the leased parquet file is gone");
+        drop(first);
+        engine.retry_pending();
+        assert!(path.exists(), "one lease still holds the file");
+        drop(second);
+        engine.retry_pending();
+        assert!(!path.exists(), "the released parquet file stays");
+        assert!(engine.pending.is_empty(), "the pending path stays");
+    }
+
+    #[test]
+    fn schema_stats_sum_the_current_files() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (_rt, mut engine) = opened(tmp.path());
+        let segment = SegmentId {
+            incarnation: 2,
+            seq: 1,
+        };
+        let newer = MessageId::new(2_000, 1, 2).expect("id");
+        install_stats(
+            &mut engine,
+            tmp.path(),
+            segment,
+            stats_for("s", 2, Some(newer), None),
+        );
+        let stats = engine.schema_stats("s");
+        assert_eq!(stats.messages, 2);
+        assert_eq!(stats.as_of, Some(newer));
+        assert!(stats.covered.contains(&segment));
+        let leaf = stats.leaves.get("value.n").expect("leaf");
+        assert_eq!(leaf.present, 2);
+        assert_eq!(leaf.nulls, 0);
+        assert_eq!(leaf.types, BTreeSet::from(["number".to_owned()]));
+    }
+
+    #[test]
+    fn a_segment_without_a_file_is_not_covered() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (_rt, engine) = opened(tmp.path());
+        assert!(engine.schema_stats("s").covered.is_empty());
+    }
+
+    #[test]
+    fn a_stale_tombstone_is_not_covered() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (_rt, mut engine) = opened(tmp.path());
+        let segment = SegmentId {
+            incarnation: 2,
+            seq: 2,
+        };
+        let older = MessageId::new(2_000, 1, 1).expect("id");
+        let newer = MessageId::new(2_000, 1, 2).expect("id");
+        engine.core.apply(
+            Record::Tombstone {
+                stream: "s".to_owned(),
+                up_to: newer,
+            },
+            1_000,
+        );
+        install_stats(
+            &mut engine,
+            tmp.path(),
+            segment,
+            stats_for("s", 2, Some(newer), Some(older)),
+        );
+        let stats = engine.schema_stats("s");
+        assert!(stats.covered.is_empty());
+        assert_eq!(stats.messages, 0);
+        assert_eq!(stats.as_of, None);
+    }
+
+    #[test]
+    fn a_parquet_listing_has_the_field_map_and_size() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (_rt, mut engine) = opened(tmp.path());
+        let segment = SegmentId {
+            incarnation: 2,
+            seq: 4,
+        };
+        let max = MessageId::new(2_000, 1, 2).expect("id");
+        let path = install_written(
+            &mut engine,
+            tmp.path(),
+            segment,
+            Written {
+                stats: stats_for("s", 2, Some(max), None),
+                fields: BTreeMap::from([("v_0".to_owned(), "value.n".to_owned())]),
+                kinds: BTreeMap::from([("v_0".to_owned(), "int64".to_owned())]),
+            },
+        );
+        let files = engine.parquet_files("s");
+        assert_eq!(files.len(), 1);
+        let info = &files[0];
+        assert_eq!(info.segment, segment);
+        assert_eq!(info.path, path);
+        assert_eq!(info.epoch, 7);
+        assert_eq!(info.bytes, 5);
+        assert_eq!(info.max_id, Some(max));
+        assert_eq!(
+            info.fields,
+            BTreeMap::from([("v_0".to_owned(), "value.n".to_owned())])
+        );
+        assert_eq!(
+            info.kinds,
+            BTreeMap::from([("v_0".to_owned(), "int64".to_owned())])
+        );
+    }
+
+    #[test]
+    fn a_dirty_file_is_not_listed() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (_rt, mut engine) = opened(tmp.path());
+        let segment = SegmentId {
+            incarnation: 2,
+            seq: 5,
+        };
+        let max = MessageId::new(2_000, 1, 2).expect("id");
+        install_written(
+            &mut engine,
+            tmp.path(),
+            segment,
+            Written {
+                stats: stats_for("s", 2, Some(max), None),
+                fields: BTreeMap::from([("v_0".to_owned(), "value.n".to_owned())]),
+                kinds: BTreeMap::from([("v_0".to_owned(), "int64".to_owned())]),
+            },
+        );
+        engine.dirty.insert(segment);
+        assert!(engine.parquet_files("s").is_empty());
+    }
+
+    #[test]
+    fn a_stale_stamp_is_not_listed() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (_rt, mut engine) = opened(tmp.path());
+        let segment = SegmentId {
+            incarnation: 2,
+            seq: 6,
+        };
+        let older = MessageId::new(2_000, 1, 1).expect("id");
+        let newer = MessageId::new(2_000, 1, 2).expect("id");
+        engine.core.apply(
+            Record::Tombstone {
+                stream: "s".to_owned(),
+                up_to: newer,
+            },
+            1_000,
+        );
+        install_written(
+            &mut engine,
+            tmp.path(),
+            segment,
+            Written {
+                stats: stats_for("s", 2, Some(newer), Some(older)),
+                fields: BTreeMap::from([("v_0".to_owned(), "value.n".to_owned())]),
+                kinds: BTreeMap::from([("v_0".to_owned(), "int64".to_owned())]),
+            },
+        );
+        assert!(engine.parquet_files("s").is_empty());
     }
 
     #[test]
@@ -4756,5 +6135,155 @@ mod tests {
             10,
         ));
         assert!(matches!(refused, Err(Error::BadName)));
+    }
+
+    #[test]
+    fn the_candidates_command_returns_the_same_runs_as_the_direct_call() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let rt = runtime();
+        let (mut engine, handle) = rt
+            .block_on(Engine::open(
+                RealFs,
+                tmp.path(),
+                Arc::new(TestClock::new(1_000)),
+                Box::new(OsRandom),
+            ))
+            .expect("open");
+        install(
+            &mut engine,
+            tmp.path(),
+            "s",
+            SegmentId {
+                incarnation: 1,
+                seq: 1,
+            },
+            MessageId::new(1_000, 1, 0).expect("id"),
+            1,
+            0,
+        );
+        install(
+            &mut engine,
+            tmp.path(),
+            "s",
+            SegmentId {
+                incarnation: 1,
+                seq: 2,
+            },
+            MessageId::new(2_000, 1, 0).expect("id"),
+            1,
+            0,
+        );
+        let direct = rt
+            .block_on(engine.candidates(vec!["s".to_owned()], 0, u64::MAX, None, None, 1))
+            .expect("candidates");
+        let task = rt.spawn(engine.run());
+        let via_handle = rt
+            .block_on(handle.candidates(vec!["s".to_owned()], 0, u64::MAX, None, None, 1))
+            .expect("candidates");
+        let starts =
+            |found: &Candidates| -> Vec<Address> { found.runs.iter().map(|l| l.start).collect() };
+        assert_eq!(starts(&direct), starts(&via_handle));
+        assert_eq!(direct.next, via_handle.next);
+        assert_eq!(direct.uncovered, via_handle.uncovered);
+        assert_eq!(direct.tombstones, via_handle.tombstones);
+        stop(&rt, handle, task).expect("clean stop");
+    }
+
+    #[test]
+    fn the_candidates_command_reports_the_tombstones_of_its_streams() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let rt = runtime();
+        let (mut engine, handle) = rt
+            .block_on(Engine::open(
+                RealFs,
+                tmp.path(),
+                Arc::new(TestClock::new(1_000)),
+                Box::new(OsRandom),
+            ))
+            .expect("open");
+        let head = MessageId::new(1_000, 1, 0).expect("id");
+        install(
+            &mut engine,
+            tmp.path(),
+            "s",
+            SegmentId {
+                incarnation: 1,
+                seq: 1,
+            },
+            head,
+            2,
+            0,
+        );
+        install(
+            &mut engine,
+            tmp.path(),
+            "t",
+            SegmentId {
+                incarnation: 1,
+                seq: 2,
+            },
+            head,
+            2,
+            0,
+        );
+        engine.core.apply(
+            Record::Tombstone {
+                stream: "s".to_owned(),
+                up_to: head,
+            },
+            1_000,
+        );
+        let task = rt.spawn(engine.run());
+        let both = rt
+            .block_on(handle.candidates(
+                vec!["s".to_owned(), "t".to_owned()],
+                0,
+                u64::MAX,
+                None,
+                None,
+                10,
+            ))
+            .expect("candidates");
+        assert_eq!(both.runs.len(), 2, "a partial tombstone keeps its run");
+        assert_eq!(both.tombstones, BTreeMap::from([("s".to_owned(), head)]));
+        let none = rt
+            .block_on(handle.candidates(vec!["t".to_owned()], 0, u64::MAX, None, None, 10))
+            .expect("candidates");
+        assert_eq!(none.runs.len(), 1);
+        assert!(none.tombstones.is_empty());
+        stop(&rt, handle, task).expect("clean stop");
+    }
+
+    #[test]
+    fn the_streams_command_lists_a_published_stream() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let rt = runtime();
+        let (engine, handle) = rt
+            .block_on(Engine::open(
+                RealFs,
+                tmp.path(),
+                Arc::new(TestClock::new(1_000)),
+                Box::new(OsRandom),
+            ))
+            .expect("open");
+        let task = rt.spawn(engine.run());
+        rt.block_on(async {
+            let message = NewMessage {
+                stream: "s".to_owned(),
+                headers: Vec::new(),
+                value: b"line".to_vec(),
+                timing: Timing::default(),
+            };
+            handle.publish(vec![message], None).await.expect("publish");
+            let streams = handle.streams().await.expect("streams");
+            assert_eq!(streams, vec!["s".to_owned()]);
+        });
+        stop(&rt, handle, task).expect("clean stop");
     }
 }
