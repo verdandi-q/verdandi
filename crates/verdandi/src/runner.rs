@@ -32,9 +32,10 @@ use verdandi_core::cluster::view::{
 };
 use verdandi_core::group::GroupStats;
 use verdandi_core::ids::SegmentId;
+use verdandi_core::keys::Keys;
 use verdandi_http::{AuthChange, AuthView, Cluster, Health, NodeInfo, Op, Peers, Reply};
 use verdandi_net::{
-    ClusterId, Hello, Net, Reply as Welcome, Wire, open_members, seal, seal_members,
+    ClusterId, Hello, Net, Reply as Welcome, Wire, open_members_any, seal, seal_members,
 };
 use verdandi_node::{
     Cmd, Effect, Inbound, Input, Job, Knobs, LEASE_MS, Msg, Node, Output, STEP_MS, Sense, Store,
@@ -85,7 +86,7 @@ pub struct Discovery {
 
 struct Disco {
     url: String,
-    key: Vec<u8>,
+    keys: Keys,
     restart: u64,
     reached: Arc<AtomicU32>,
     may_found: bool,
@@ -483,7 +484,7 @@ impl Driver {
     // allow: the builder takes the full node setup
     #[allow(clippy::too_many_arguments)]
     async fn build(
-        key: &[u8],
+        keys: Keys,
         listen: &str,
         peers: Vec<(u64, String)>,
         found: bool,
@@ -536,7 +537,7 @@ impl Driver {
         let store = get::<Store>(&part("store"))?.unwrap_or_default();
         let dropped = get::<BTreeMap<u64, u64>>(&part("dropped"))?.unwrap_or_default();
         let epochs = get::<BTreeMap<u64, u64>>(&part("epochs"))?.unwrap_or_default();
-        let (net, rx) = Net::start(key, listen, me).await?;
+        let (net, rx) = Net::start_keys(keys.clone(), listen, me).await?;
         net.set_cluster(cluster);
         for (id, addr) in &peers {
             net.connect(*id, addr);
@@ -612,7 +613,7 @@ impl Driver {
         let may_found = discovery.is_some() && members.is_empty() && cluster.is_none();
         let disco = discovery.map(|d| Disco {
             url: d.url,
-            key: key.to_vec(),
+            keys: keys.clone(),
             restart,
             reached: Arc::new(AtomicU32::new(0)),
             may_found,
@@ -710,8 +711,29 @@ impl Runner {
         discovery: Option<Discovery>,
         engine: Option<Handle>,
     ) -> Result<Runner> {
-        Runner::launch_with(
-            key,
+        Runner::launch_keys(
+            Keys::single(key.to_vec()),
+            listen,
+            peers,
+            found,
+            dir,
+            discovery,
+            engine,
+        )
+        .await
+    }
+
+    pub async fn launch_keys(
+        keys: Keys,
+        listen: &str,
+        peers: Vec<(u64, String)>,
+        found: bool,
+        dir: PathBuf,
+        discovery: Option<Discovery>,
+        engine: Option<Handle>,
+    ) -> Result<Runner> {
+        Runner::launch_with_keys(
+            keys,
             listen,
             peers,
             found,
@@ -737,8 +759,35 @@ impl Runner {
         metadata: &str,
         format_max: u16,
     ) -> Result<Runner> {
+        Runner::launch_with_keys(
+            Keys::single(key.to_vec()),
+            listen,
+            peers,
+            found,
+            dir,
+            discovery,
+            engine,
+            metadata,
+            format_max,
+        )
+        .await
+    }
+
+    // allow: the launcher takes the full node setup and the metadata URL
+    #[allow(clippy::too_many_arguments)]
+    pub async fn launch_with_keys(
+        keys: Keys,
+        listen: &str,
+        peers: Vec<(u64, String)>,
+        found: bool,
+        dir: PathBuf,
+        discovery: Option<Discovery>,
+        engine: Option<Handle>,
+        metadata: &str,
+        format_max: u16,
+    ) -> Result<Runner> {
         let mut driver = Driver::build(
-            key,
+            keys,
             listen,
             peers,
             found,
@@ -823,9 +872,12 @@ impl Runner {
     }
 
     pub fn cluster(&self, key: &[u8]) -> Cluster {
-        let (seen, me, addr, sealing) =
-            (self.seen.clone(), self.me, self.addr.clone(), key.to_vec());
-        let hello = move |hello: Hello| {
+        self.cluster_keys(Keys::single(key.to_vec()))
+    }
+
+    pub fn cluster_keys(&self, keys: Keys) -> Cluster {
+        let (seen, me, addr) = (self.seen.clone(), self.me, self.addr.clone());
+        let hello = move |hello: Hello, sealing: &[u8]| {
             let mut s = seen.lock().unwrap();
             if let Some(theirs) = hello.cluster
                 && s.heard.len() < verdandi_net::MEMBERS_MAX
@@ -846,7 +898,7 @@ impl Runner {
                 cluster: s.cluster,
                 members: list,
             };
-            seal_members(&sealing, &reply).unwrap_or_default()
+            seal_members(sealing, &reply).unwrap_or_default()
         };
         let seen = self.seen.clone();
         let me = self.me;
@@ -949,7 +1001,7 @@ impl Runner {
             let mut rng = OsRandom;
             let _ = rng.fill(bytes);
         };
-        Cluster::new(key.to_vec(), Box::new(hello), Box::new(status))
+        Cluster::new_with_sealer(keys, Box::new(hello), Box::new(status))
             .with_peers(Box::new(peers))
             .with_health(health)
             .with_ask(Box::new(ask))
@@ -2151,7 +2203,7 @@ impl Driver {
         if self.tick % (every / STEP_MS) == 1 {
             tokio::spawn(hello_round(
                 d.url.clone(),
-                d.key.clone(),
+                d.keys.clone(),
                 self.node.view.own().body.address.clone(),
                 (self.me, d.restart),
                 self.seen.clone(),
@@ -2396,7 +2448,7 @@ async fn disk_use(handle: &Handle) -> Result<(Option<u64>, u64)> {
 
 async fn hello_round(
     url: String,
-    key: Vec<u8>,
+    keys: Keys,
     addr: String,
     (node, incarnation): (u64, u64),
     seen: Arc<Mutex<Seen>>,
@@ -2415,9 +2467,6 @@ async fn hello_round(
         sent_ms,
         cluster: seen.lock().unwrap().cluster,
     };
-    let Ok(body) = seal(&key, &hello) else {
-        return;
-    };
     let client = reqwest::Client::builder()
         .timeout(HELLO_TIMEOUT)
         .pool_max_idle_per_host(0)
@@ -2426,37 +2475,53 @@ async fn hello_round(
         return;
     };
     let target = format!("{}/s/_vd.hello", url.trim_end_matches('/'));
-    let reply = match client.post(target).body(body).send().await {
-        Ok(reply) if reply.status().is_success() => reply.bytes().await,
-        Ok(reply) => {
-            warn!("hello refused with {}", reply.status());
+    let mut refused = None;
+    for key in keys.all() {
+        let Ok(body) = seal(key, &hello) else {
             return;
+        };
+        match client.post(&target).body(body).send().await {
+            Ok(reply) if reply.status().is_success() => {
+                let bytes = reply.bytes().await;
+                let Some(reply) = bytes.ok().and_then(|b| open_members_any(&keys, &b).ok())
+                else {
+                    warn!("hello reply is not valid");
+                    return;
+                };
+                let mut seen = seen.lock().unwrap();
+                if let (Some(theirs), Some(first)) = (reply.cluster, reply.members.first()) {
+                    seen.heard.push((first.0, theirs));
+                }
+                for (id, at, member) in reply
+                    .members
+                    .into_iter()
+                    .filter(|m| m.0 != node && m.0 != 0)
+                {
+                    seen.learn(id, at, member);
+                }
+                reached.fetch_add(1, Relaxed);
+                return;
+            }
+            Ok(reply) if reply.status() == reqwest::StatusCode::BAD_REQUEST => {
+                refused = Some(reply.status());
+            }
+            Ok(reply) => {
+                warn!("hello refused with {}", reply.status());
+                return;
+            }
+            Err(e) if e.is_timeout() => {
+                reached.fetch_add(1, Relaxed);
+                return;
+            }
+            Err(e) => {
+                warn!("hello failed: {e}");
+                return;
+            }
         }
-        Err(e) if e.is_timeout() => {
-            reached.fetch_add(1, Relaxed);
-            return;
-        }
-        Err(e) => {
-            warn!("hello failed: {e}");
-            return;
-        }
-    };
-    let Some(reply) = reply.ok().and_then(|b| open_members(&key, &b).ok()) else {
-        warn!("hello reply is not valid");
-        return;
-    };
-    let mut seen = seen.lock().unwrap();
-    if let (Some(theirs), Some(first)) = (reply.cluster, reply.members.first()) {
-        seen.heard.push((first.0, theirs));
     }
-    for (id, at, member) in reply
-        .members
-        .into_iter()
-        .filter(|m| m.0 != node && m.0 != 0)
-    {
-        seen.learn(id, at, member);
+    if let Some(status) = refused {
+        warn!("hello refused with {status}");
     }
-    reached.fetch_add(1, Relaxed);
 }
 
 #[cfg(test)]
@@ -2469,7 +2534,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let dir = tempfile::tempdir_in(root).unwrap();
         let mut driver = Driver::build(
-            b"cluster key",
+            Keys::single(b"cluster key".to_vec()),
             "127.0.0.1:0",
             Vec::new(),
             true,
@@ -2518,7 +2583,7 @@ mod tests {
         .unwrap();
         tokio::spawn(engine.run());
         let mut driver = Driver::build(
-            b"cluster key",
+            Keys::single(b"cluster key".to_vec()),
             "127.0.0.1:0",
             Vec::new(),
             true,

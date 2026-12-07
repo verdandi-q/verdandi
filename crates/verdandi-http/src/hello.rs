@@ -13,7 +13,8 @@ use verdandi_core::auth::{
     TokenRecord, admin_token, digests_equal, hash_secret, hkdf_sha256, parse,
 };
 use verdandi_core::group::GroupStats;
-use verdandi_net::{Hello, open};
+use verdandi_core::keys::{Keys, fingerprint};
+use verdandi_net::{Hello, open_any_with_key};
 
 use crate::auth::{AuthFn, ProposeFn, RandomFn};
 use crate::error::Fail;
@@ -40,10 +41,10 @@ type GroupsFn = Box<dyn Fn() -> Vec<(String, GroupStats)> + Send + Sync>;
 pub type AuditFn = Box<dyn Fn(String) + Send + Sync>;
 
 pub struct Cluster {
-    pub(crate) key: Vec<u8>,
+    pub(crate) key: Keys,
     pub(crate) peers: Option<PeersFn>,
     pub(crate) http_ports: BTreeMap<u64, u16>,
-    hello: Box<dyn Fn(Hello) -> Vec<u8> + Send + Sync>,
+    hello: Box<dyn Fn(Hello, &[u8]) -> Vec<u8> + Send + Sync>,
     status: Box<dyn Fn() -> String + Send + Sync>,
     seen: Mutex<HashMap<u64, Instant>>,
     pub(crate) health: Option<Health>,
@@ -61,7 +62,7 @@ pub struct Cluster {
     pub(crate) random: Option<RandomFn>,
     pub(crate) audit: Option<AuditFn>,
     denied: Mutex<HashMap<String, Instant>>,
-    admin: OnceLock<TokenRecord>,
+    admins: OnceLock<Vec<TokenRecord>>,
 }
 
 pub struct Health {
@@ -73,6 +74,26 @@ impl Cluster {
     pub fn new(
         key: Vec<u8>,
         hello: Box<dyn Fn(Hello) -> Vec<u8> + Send + Sync>,
+        status: Box<dyn Fn() -> String + Send + Sync>,
+    ) -> Cluster {
+        Cluster::new_with_sealer(
+            Keys::single(key),
+            Box::new(move |h, _key| hello(h)),
+            status,
+        )
+    }
+
+    pub fn new_with_keys(
+        key: Keys,
+        hello: Box<dyn Fn(Hello) -> Vec<u8> + Send + Sync>,
+        status: Box<dyn Fn() -> String + Send + Sync>,
+    ) -> Cluster {
+        Cluster::new_with_sealer(key, Box::new(move |h, _key| hello(h)), status)
+    }
+
+    pub fn new_with_sealer(
+        key: Keys,
+        hello: Box<dyn Fn(Hello, &[u8]) -> Vec<u8> + Send + Sync>,
         status: Box<dyn Fn() -> String + Send + Sync>,
     ) -> Cluster {
         Cluster {
@@ -97,7 +118,7 @@ impl Cluster {
             random: None,
             audit: None,
             denied: Mutex::default(),
-            admin: OnceLock::new(),
+            admins: OnceLock::new(),
         }
     }
 
@@ -219,21 +240,31 @@ impl Cluster {
         self.audit("denied", token, None);
     }
 
-    pub(crate) fn admin(&self) -> &TokenRecord {
-        self.admin.get_or_init(|| {
-            let (_, secret) = parse(&admin_token(&self.key)).expect("the admin token parses");
-            TokenRecord {
-                id: "admin".to_owned(),
-                secret_hash: hash_secret(&secret),
-                user: "admin".to_owned(),
-                grants: Vec::new(),
-            }
+    pub(crate) fn admins(&self) -> &[TokenRecord] {
+        self.admins.get_or_init(|| {
+            self.key
+                .all()
+                .map(|key| {
+                    let (_, secret) = parse(&admin_token(key)).expect("the admin token parses");
+                    TokenRecord {
+                        id: "admin".to_owned(),
+                        secret_hash: hash_secret(&secret),
+                        user: "admin".to_owned(),
+                        grants: Vec::new(),
+                    }
+                })
+                .collect()
         })
     }
 
-    pub(crate) fn accept(&self, sealed: &[u8]) -> Result<Hello, Fail> {
+    pub(crate) fn rotation(&self) -> Option<(String, String)> {
+        let next = self.key.next.as_ref()?;
+        Some((fingerprint(&self.key.current), fingerprint(next)))
+    }
+
+    pub(crate) fn accept(&self, sealed: &[u8]) -> Result<(Hello, &[u8]), Fail> {
         let bad = || refuse(StatusCode::BAD_REQUEST, "the hello is not valid");
-        let hello = open(&self.key, sealed).map_err(|_| bad())?;
+        let (hello, key) = open_any_with_key(&self.key, sealed).map_err(|_| bad())?;
         let now = u64::try_from(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -243,7 +274,7 @@ impl Cluster {
         if hello.sent_ms.abs_diff(now) > SKEW_MS {
             return Err(refuse(StatusCode::BAD_REQUEST, "the hello clock is off"));
         }
-        Ok(hello)
+        Ok((hello, key))
     }
 
     fn fresh(&self, sealed: &[u8]) -> bool {
@@ -273,8 +304,13 @@ pub(crate) fn bearer_key(cluster: &Cluster, headers: &HeaderMap) -> Result<(), F
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(|v| key_digest(v.as_bytes()));
-    let want = key_digest(&cluster.key);
-    if sent.is_some_and(|sent| digests_equal(&sent, &want)) {
+    let accepted = sent.is_some_and(|sent| {
+        cluster
+            .key
+            .all()
+            .any(|key| digests_equal(&sent, &key_digest(key)))
+    });
+    if accepted {
         return Ok(());
     }
     Err(Fail::new(
@@ -294,7 +330,7 @@ pub async fn hello(
     Extension(cluster): Extension<Arc<Cluster>>,
     body: Bytes,
 ) -> Result<impl IntoResponse, Fail> {
-    let hello = cluster.accept(&body)?;
+    let (hello, key) = cluster.accept(&body)?;
     if !cluster.fresh(&body) {
         return Err(refuse(
             StatusCode::CONFLICT,
@@ -304,7 +340,7 @@ pub async fn hello(
     if hello.addr == HOP_ADDR || hello.addr.starts_with("hop:") {
         return Err(refuse(StatusCode::BAD_REQUEST, "the hello is not valid"));
     }
-    let reply = (cluster.hello)(hello);
+    let reply = (cluster.hello)(hello, key);
     if reply.is_empty() {
         return Err(refuse(StatusCode::INTERNAL_SERVER_ERROR, "no reply"));
     }

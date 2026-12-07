@@ -225,14 +225,25 @@ async fn authorize(mut request: Request, cluster: &Cluster, need: Need) -> Resul
         .map(str::to_owned);
     let view = snapshot(cluster);
     let mut records = view.tokens.clone();
-    records.push(cluster.admin().clone());
+    let admins = cluster.admins();
+    records.extend(admins.iter().cloned());
     let id = token
         .as_deref()
         .and_then(auth::parse)
         .map(|(id, _)| id.to_owned());
-    let Some(principal) =
-        token.and_then(|token| Principal::resolve(&view.users, &view.roles, &records, &token))
-    else {
+    let Some(principal) = token.as_deref().and_then(|token| {
+        admins
+            .iter()
+            .find_map(|record| {
+                Principal::resolve(
+                    &view.users,
+                    &view.roles,
+                    std::slice::from_ref(record),
+                    token,
+                )
+            })
+            .or_else(|| Principal::resolve(&view.users, &view.roles, &records, token))
+    }) else {
         cluster.audit_denied(id.as_deref());
         return Err(unauthorised());
     };

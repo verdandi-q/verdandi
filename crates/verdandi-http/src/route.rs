@@ -115,7 +115,7 @@ impl Route {
                     .ok()
                     .and_then(|text| STANDARD.decode(text).ok())
                     .unwrap_or_default();
-                let hello = cluster.accept(&sealed)?;
+                let hello = cluster.accept(&sealed)?.0;
                 let Some((target, path)) = parse_hop(&hello.addr) else {
                     return Err(Fail::new(
                         StatusCode::FORBIDDEN,
@@ -165,7 +165,7 @@ impl Route {
             sent_ms: u64::try_from(now.as_millis()).ok()?,
             cluster: None,
         };
-        seal(&self.cluster.key, &hello)
+        seal(&self.cluster.key.current, &hello)
             .ok()
             .map(|sealed| STANDARD.encode(sealed))
     }

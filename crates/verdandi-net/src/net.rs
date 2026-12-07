@@ -9,6 +9,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
+use verdandi_core::keys::Keys;
 use verdandi_node::Msg;
 
 use crate::link::{Link, Reader, Writer};
@@ -96,7 +97,7 @@ impl Peer {
 }
 
 struct Inner {
-    key: Vec<u8>,
+    keys: Keys,
     me: u64,
     addr: String,
     peers: Mutex<HashMap<u64, Arc<Peer>>>,
@@ -118,10 +119,18 @@ impl Net {
         listen: &str,
         me: u64,
     ) -> Result<(Net, mpsc::Receiver<(u64, Wire, Msg)>)> {
+        Self::start_keys(Keys::single(key.to_vec()), listen, me).await
+    }
+
+    pub async fn start_keys(
+        keys: Keys,
+        listen: &str,
+        me: u64,
+    ) -> Result<(Net, mpsc::Receiver<(u64, Wire, Msg)>)> {
         let listener = TcpListener::bind(listen).await?;
         let (tx, rx) = mpsc::channel(INBOUND);
         let net = Net(Arc::new(Inner {
-            key: key.to_vec(),
+            keys,
             me,
             addr: listener.local_addr()?.to_string(),
             peers: Mutex::default(),
@@ -142,8 +151,10 @@ impl Net {
                 };
                 let net = accepting.clone();
                 tokio::spawn(async move {
-                    let (key, me, addr) = (&net.0.key, net.0.me, &net.0.addr);
-                    if let Ok(Ok(link)) = timeout(STEP, Link::accept(key, stream, me, addr)).await {
+                    let (keys, me, addr) = (&net.0.keys, net.0.me, &net.0.addr);
+                    if let Ok(Ok(link)) =
+                        timeout(STEP, Link::accept_any(keys, stream, me, addr)).await
+                    {
                         net.run(link, false);
                     }
                 });
@@ -249,8 +260,8 @@ impl Net {
         let Some(addr) = addr.filter(|_| !self.0.is_blocked(to)) else {
             return false;
         };
-        let (key, me, mine) = (&self.0.key, self.0.me, &self.0.addr);
-        match timeout(STEP, Link::connect(key, addr, me, mine)).await {
+        let (keys, me, mine) = (&self.0.keys, self.0.me, &self.0.addr);
+        match timeout(STEP, Link::connect_any(keys, addr, me, mine)).await {
             Ok(Ok(link)) if link.peer().0 == to => self.run(link, true),
             _ => false,
         }

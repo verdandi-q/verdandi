@@ -10,6 +10,7 @@ use tokio::sync::watch;
 use tracing::Level;
 use verdandi::backup::{Backup, Source};
 use verdandi::runner::{Discovery, Runner, own_id};
+use verdandi_core::keys::{Keys, fingerprint};
 use verdandi_core::{Timing, auth, names};
 use verdandi_http::{Node, OPEN_MODE};
 use verdandi_net::key_ok;
@@ -20,11 +21,12 @@ use verdandi_store::fs::RealFs;
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const KEY: &str = "VERDANDI_CLUSTER_KEY";
+const NEXT: &str = "VERDANDI_NEXT_CLUSTER_KEY";
 const URL: &str = "VERDANDI_CLUSTER_URL";
 const BACKUP: &str = "VERDANDI_BACKUP_URL";
 
 struct Cluster {
-    key: String,
+    keys: Keys,
     url: Option<String>,
 }
 
@@ -43,18 +45,26 @@ fn bind_ip() -> anyhow::Result<IpAddr> {
 }
 
 fn cluster() -> anyhow::Result<Option<Cluster>> {
-    let (key, url) = (env(KEY)?, env(URL)?);
+    let (key, next, url) = (env(KEY)?, env(NEXT)?, env(URL)?);
     let Some(key) = key else {
+        if std::env::var_os(NEXT).is_some() {
+            bail!("{NEXT} is set without {KEY}. Set {KEY}, or unset {NEXT} to start in open mode.");
+        }
         if std::env::var_os(URL).is_some() {
             bail!("{URL} is set without {KEY}. Set {KEY}, or unset {URL} to start in open mode.");
         }
         return Ok(None);
     };
     key_ok(key.as_bytes()).map_err(|e| anyhow!("{KEY} is not valid: {e}"))?;
+    if let Some(next) = &next {
+        key_ok(next.as_bytes()).map_err(|e| anyhow!("{NEXT} is not valid: {e}"))?;
+    }
+    let keys = Keys::new(key.into_bytes(), next.map(String::into_bytes))
+        .map_err(|e| anyhow!("{NEXT} must differ from {KEY}: {e}"))?;
     if let Some(url) = &url {
         reqwest::Url::parse(url).with_context(|| format!("{URL} is not a URL"))?;
     }
-    Ok(Some(Cluster { key, url }))
+    Ok(Some(Cluster { keys, url }))
 }
 
 fn backup(cluster: Option<&Cluster>) -> anyhow::Result<Option<Backup>> {
@@ -63,7 +73,7 @@ fn backup(cluster: Option<&Cluster>) -> anyhow::Result<Option<Backup>> {
     };
     let (store, root) = Backup::parse(&url).with_context(|| format!("{BACKUP} is not valid"))?;
     let key = match cluster {
-        Some(c) => c.key.as_bytes().to_vec(),
+        Some(c) => c.keys.current.clone(),
         None => {
             std::fs::create_dir_all("data").context("create ./data")?;
             verdandi::backup::open_key(Path::new("data")).context("read ./data/node-id")?
@@ -133,6 +143,15 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn run(cluster: Option<Cluster>, backup: Option<Backup>) -> anyhow::Result<()> {
+    if let Some(c) = &cluster
+        && let Some(next) = &c.keys.next
+    {
+        tracing::warn!(
+            current = %fingerprint(&c.keys.current),
+            next = %fingerprint(next),
+            "key rotation in progress; the backup namespace stays on the current key until promotion"
+        );
+    }
     let ip = bind_ip()?;
     let address = SocketAddr::new(ip, 8080);
     let mut terminate = signal(SignalKind::terminate()).context("listen for SIGTERM")?;
@@ -181,8 +200,8 @@ async fn run(cluster: Option<Cluster>, backup: Option<Backup>) -> anyhow::Result
             }),
             None => None,
         };
-        let started = Runner::launch(
-            c.key.as_bytes(),
+        let started = Runner::launch_keys(
+            c.keys.clone(),
             &listen,
             Vec::new(),
             found,
@@ -195,7 +214,7 @@ async fn run(cluster: Option<Cluster>, backup: Option<Backup>) -> anyhow::Result
         let audit = handle.clone();
         http_cluster = Some(Arc::new(
             started
-                .cluster(c.key.as_bytes())
+                .cluster_keys(c.keys.clone())
                 .with_backup(backup.is_some())
                 .with_audit(Box::new(move |line: String| {
                     let handle = audit.clone();

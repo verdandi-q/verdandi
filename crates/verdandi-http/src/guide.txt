@@ -170,6 +170,9 @@ The /n/ routes and GET /s/_vd.status need the Nodes permission too.
 Send the administrator token as the bearer on the Nodes routes.
 GET / with Accept: text/plain gives this guide and stays open.
 GET / as JSON needs the Nodes permission when tokens are on.
+While a cluster rotates its key, two keys can be live. Set the next key on every
+node, roll, then promote it. The backup keeps the current key's namespace and
+namespaces never merge. The old backup is readable only with the old key.
 
 STATUS
   curl http://{host}/

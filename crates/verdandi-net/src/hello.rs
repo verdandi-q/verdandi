@@ -2,6 +2,7 @@ use std::io::{Error, ErrorKind, Result};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use verdandi_core::keys::Keys;
 
 use crate::link::{ADDR_MAX, HELLO_LABEL, handshake};
 
@@ -51,6 +52,25 @@ fn open_of<T: DeserializeOwned>(key: &[u8], bytes: &[u8], max: usize) -> Result<
     postcard::from_bytes(&out[..n]).map_err(bad)
 }
 
+fn open_any_key_of<'a, T: DeserializeOwned>(
+    keys: &'a Keys,
+    bytes: &[u8],
+    max: usize,
+) -> Result<(T, &'a [u8])> {
+    let mut refused = None;
+    for key in keys.all() {
+        match open_of(key, bytes, max) {
+            Ok(value) => return Ok((value, key)),
+            Err(e) => refused = Some(e),
+        }
+    }
+    Err(refused.unwrap_or_else(|| bad("no key in the ring")))
+}
+
+fn open_any_of<T: DeserializeOwned>(keys: &Keys, bytes: &[u8], max: usize) -> Result<T> {
+    open_any_key_of(keys, bytes, max).map(|(value, _)| value)
+}
+
 pub fn seal(key: &[u8], hello: &Hello) -> Result<Vec<u8>> {
     if hello.addr.len() > ADDR_MAX {
         return Err(bad("address too long"));
@@ -59,11 +79,19 @@ pub fn seal(key: &[u8], hello: &Hello) -> Result<Vec<u8>> {
 }
 
 pub fn open(key: &[u8], bytes: &[u8]) -> Result<Hello> {
-    let hello: Hello = open_of(key, bytes, HELLO_MAX)?;
+    open_any(&Keys::single(key.to_vec()), bytes)
+}
+
+pub fn open_any(keys: &Keys, bytes: &[u8]) -> Result<Hello> {
+    open_any_with_key(keys, bytes).map(|(hello, _)| hello)
+}
+
+pub fn open_any_with_key<'a>(keys: &'a Keys, bytes: &[u8]) -> Result<(Hello, &'a [u8])> {
+    let (hello, key) = open_any_key_of::<Hello>(keys, bytes, HELLO_MAX)?;
     if hello.addr.len() > ADDR_MAX {
         return Err(bad("address too long"));
     }
-    Ok(hello)
+    Ok((hello, key))
 }
 
 pub fn seal_members(key: &[u8], reply: &Reply) -> Result<Vec<u8>> {
@@ -75,7 +103,11 @@ pub fn seal_members(key: &[u8], reply: &Reply) -> Result<Vec<u8>> {
 }
 
 pub fn open_members(key: &[u8], bytes: &[u8]) -> Result<Reply> {
-    let reply: Reply = open_of(key, bytes, REPLY_MAX)?;
+    open_members_any(&Keys::single(key.to_vec()), bytes)
+}
+
+pub fn open_members_any(keys: &Keys, bytes: &[u8]) -> Result<Reply> {
+    let reply: Reply = open_any_of(keys, bytes, REPLY_MAX)?;
     let members = &reply.members;
     if members.len() > MEMBERS_MAX || members.iter().any(|m| m.1.len() > ADDR_MAX) {
         return Err(bad("member list too large"));

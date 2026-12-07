@@ -567,3 +567,33 @@ pub async fn restore(backup: &Backup, handle: &Handle, dir: &Path, cluster: bool
         .await
         .context("the node cannot restore from the backup. Fix the backup or remove VERDANDI_BACKUP_URL, then restart")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object_store::memory::InMemory;
+
+    fn prefix(backup: &Backup) -> String {
+        backup
+            .cluster_key()
+            .as_ref()
+            .split('/')
+            .nth(1)
+            .expect("a prefix segment")
+            .to_owned()
+    }
+
+    #[test]
+    fn a_backup_prefix_follows_the_current_key_only() {
+        let root = Key::parse("root").expect("a root");
+        let store = || -> Arc<dyn ObjectStore> {
+            let memory: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            memory
+        };
+        let current = Backup::with_store(store(), root.clone(), b"old key");
+        let same = Backup::with_store(store(), root.clone(), b"old key");
+        assert_eq!(current.cluster_key(), same.cluster_key());
+        let promoted = Backup::with_store(store(), root, b"new key");
+        assert_ne!(prefix(&current), prefix(&promoted));
+    }
+}

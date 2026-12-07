@@ -70,6 +70,16 @@ Set `ROW09_DATA_GB` (default 1) for the volume size per node. The row text says 
 
 On scale-in, the lifecycle hook `verdandi-stop` holds the instance. A small service on the instance stops the container (up to 120 s), then completes the hook. The role can complete the hook of this group only.
 
+## Rotate the cluster key
+
+A rotation takes two rolls. Set `VERDANDI_NEXT_CLUSTER_KEY` to the new key and keep `VERDANDI_CLUSTER_KEY` on the old key:
+
+1. Set `VERDANDI_NEXT_CLUSTER_KEY=<new>` on every node and roll. Every node now accepts the old key and the new key. The backup namespace stays on the old key.
+2. Set `VERDANDI_CLUSTER_KEY=<new>` and remove `VERDANDI_NEXT_CLUSTER_KEY` on every node and roll. The backup namespace moves to the new key.
+3. The old backup stays frozen under the old prefix. It is readable only with the old key. The two namespaces never merge.
+
+The startup log shows the fingerprint of each key, never the key itself. The `GET /` warnings also name the rotation while the next key is live.
+
 ## HTTPS
 
 By default the load balancer listens on plain HTTP, port 80. Plain HTTP sends the admin token of the `/n/` routes in clear. Use plain HTTP only on a trusted network.

@@ -13,7 +13,7 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 #[test]
-fn i06_the_product_reads_no_argument_and_only_the_three_verdandi_variables() {
+fn i06_the_product_reads_no_argument_and_only_the_verdandi_variables() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut files = Vec::new();
     for name in [
@@ -49,7 +49,8 @@ fn i06_the_product_reads_no_argument_and_only_the_three_verdandi_variables() {
         [
             "VERDANDI_BACKUP_URL",
             "VERDANDI_CLUSTER_KEY",
-            "VERDANDI_CLUSTER_URL"
+            "VERDANDI_CLUSTER_URL",
+            "VERDANDI_NEXT_CLUSTER_KEY"
         ]
     );
 }

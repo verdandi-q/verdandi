@@ -16,6 +16,6 @@ mod net;
 pub use net::{Net, Wire};
 mod hello;
 pub use hello::{
-    ClusterId, HELLO_MAX, Hello, MEMBERS_MAX, Members, Reply, open, open_members, seal,
-    seal_members,
+    ClusterId, HELLO_MAX, Hello, MEMBERS_MAX, Members, Reply, open, open_any, open_any_with_key,
+    open_members, open_members_any, seal, seal_members,
 };

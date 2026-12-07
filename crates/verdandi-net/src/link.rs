@@ -10,6 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpStream, ToSocketAddrs};
 use tokio::time::timeout;
+use verdandi_core::keys::Keys;
 use verdandi_node::Msg;
 
 use crate::{decode, encode};
@@ -98,6 +99,19 @@ pub struct Link {
     peer: (u64, String),
 }
 
+enum Attempt {
+    Refused(Error),
+    Fatal(Error),
+}
+
+impl Attempt {
+    fn error(self) -> Error {
+        match self {
+            Attempt::Refused(e) | Attempt::Fatal(e) => e,
+        }
+    }
+}
+
 impl Link {
     pub async fn connect(
         key: &[u8],
@@ -105,11 +119,56 @@ impl Link {
         me: u64,
         my_addr: &str,
     ) -> Result<Link> {
-        Self::start(key, TcpStream::connect(addr).await?, me, my_addr, true).await
+        Self::connect_any(&Keys::single(key.to_vec()), addr, me, my_addr).await
+    }
+
+    pub async fn connect_any(
+        keys: &Keys,
+        addr: impl ToSocketAddrs,
+        me: u64,
+        my_addr: &str,
+    ) -> Result<Link> {
+        let mut refused = None;
+        for key in keys.all() {
+            let stream = TcpStream::connect(&addr).await?;
+            match Self::dial(key, stream, me, my_addr).await {
+                Ok(link) => return Ok(link),
+                Err(Attempt::Refused(e)) => refused = Some(e),
+                Err(Attempt::Fatal(e)) => return Err(e),
+            }
+        }
+        Err(refused.unwrap_or_else(|| bad("no key in the ring")))
     }
 
     pub async fn accept(key: &[u8], stream: TcpStream, me: u64, my_addr: &str) -> Result<Link> {
-        Self::start(key, stream, me, my_addr, false).await
+        Self::accept_any(&Keys::single(key.to_vec()), stream, me, my_addr).await
+    }
+
+    pub async fn accept_any(
+        keys: &Keys,
+        stream: TcpStream,
+        me: u64,
+        my_addr: &str,
+    ) -> Result<Link> {
+        stream.set_nodelay(true)?;
+        let mut rd = vec![0u8; NOISE_MAX];
+        let mut wr = vec![0u8; 4 + NOISE_MAX];
+        let (mut sr, sw) = stream.into_split();
+        let n = read_raw(&mut sr, &mut rd).await?;
+        let mut opened = None;
+        for key in keys.all() {
+            let mut hs = handshake(LINK_LABEL, key, false)?;
+            if hs.read_message(&rd[..n], &mut wr[4..]).is_ok() {
+                opened = Some(hs);
+                break;
+            }
+        }
+        let Some(hs) = opened else {
+            return Err(bad("link key refused"));
+        };
+        Self::carry(hs, sr, sw, rd, wr, me, my_addr)
+            .await
+            .map_err(Attempt::error)
     }
 
     pub fn peer(&self) -> (u64, &str) {
@@ -128,28 +187,54 @@ impl Link {
         decode(&self.rd.recv_bytes(MAX_FRAME).await?).map_err(bad)
     }
 
-    async fn start(
+    async fn dial(
         key: &[u8],
         stream: TcpStream,
         me: u64,
         my_addr: &str,
-        initiator: bool,
-    ) -> Result<Link> {
-        stream.set_nodelay(true)?;
-        let mut hs = handshake(LINK_LABEL, key, initiator)?;
-        let mut rd = vec![0u8; NOISE_MAX];
-        let mut wr = vec![0u8; 4 + NOISE_MAX];
-        let (mut sr, mut sw) = stream.into_split();
+    ) -> std::result::Result<Link, Attempt> {
+        stream.set_nodelay(true).map_err(Attempt::Fatal)?;
+        let hs = handshake(LINK_LABEL, key, true).map_err(Attempt::Refused)?;
+        let (sr, sw) = stream.into_split();
+        Self::carry(
+            hs,
+            sr,
+            sw,
+            vec![0u8; NOISE_MAX],
+            vec![0u8; 4 + NOISE_MAX],
+            me,
+            my_addr,
+        )
+        .await
+    }
+
+    async fn carry(
+        mut hs: HandshakeState,
+        mut sr: OwnedReadHalf,
+        mut sw: OwnedWriteHalf,
+        mut rd: Vec<u8>,
+        mut wr: Vec<u8>,
+        me: u64,
+        my_addr: &str,
+    ) -> std::result::Result<Link, Attempt> {
         while !hs.is_handshake_finished() {
             if hs.is_my_turn() {
-                let n = hs.write_message(&[], &mut wr[4..]).map_err(bad)?;
-                write_raw(&mut sw, &mut wr, n).await?;
+                let n = hs
+                    .write_message(&[], &mut wr[4..])
+                    .map_err(|e| Attempt::Refused(bad(e)))?;
+                write_raw(&mut sw, &mut wr, n)
+                    .await
+                    .map_err(Attempt::Refused)?;
             } else {
-                let n = read_raw(&mut sr, &mut rd).await?;
-                hs.read_message(&rd[..n], &mut wr[4..]).map_err(bad)?;
+                let n = read_raw(&mut sr, &mut rd).await.map_err(Attempt::Refused)?;
+                hs.read_message(&rd[..n], &mut wr[4..])
+                    .map_err(|e| Attempt::Refused(bad(e)))?;
             }
         }
-        let noise = Arc::new(hs.into_stateless_transport_mode().map_err(bad)?);
+        let noise = Arc::new(
+            hs.into_stateless_transport_mode()
+                .map_err(|e| Attempt::Fatal(bad(e)))?,
+        );
         let mut link = Link {
             rd: Reader {
                 stream: sr,
@@ -168,18 +253,22 @@ impl Link {
             peer: (0, String::new()),
         };
         if my_addr.len() > ADDR_MAX {
-            return Err(bad("address too long"));
+            return Err(Attempt::Fatal(bad("address too long")));
         }
         let mut hello = me.to_be_bytes().to_vec();
         hello.extend_from_slice(my_addr.as_bytes());
-        link.wr.send_bytes(&hello).await?;
-        let hello = link.rd.recv_bytes(HELLO_MAX).await?;
+        link.wr.send_bytes(&hello).await.map_err(Attempt::Fatal)?;
+        let hello = link
+            .rd
+            .recv_bytes(HELLO_MAX)
+            .await
+            .map_err(Attempt::Fatal)?;
         let (id, addr) = hello
             .split_first_chunk::<8>()
-            .ok_or_else(|| bad("short hello"))?;
-        let addr = String::from_utf8(addr.to_vec()).map_err(bad)?;
+            .ok_or_else(|| Attempt::Fatal(bad("short hello")))?;
+        let addr = String::from_utf8(addr.to_vec()).map_err(|e| Attempt::Fatal(bad(e)))?;
         if addr.len() > ADDR_MAX || addr.parse::<SocketAddr>().is_err() {
-            return Err(bad("bad peer address"));
+            return Err(Attempt::Fatal(bad("bad peer address")));
         }
         link.peer = (u64::from_be_bytes(*id), addr);
         Ok(link)

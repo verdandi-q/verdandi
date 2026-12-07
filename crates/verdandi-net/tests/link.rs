@@ -5,10 +5,44 @@ use raft::eraftpb::{Entry, Message};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use verdandi_core::keys::Keys;
 use verdandi_net::{Link, MAX_FRAME};
 use verdandi_node::Msg;
 
 const KEY: &[u8] = b"cluster key";
+const NEXT: &[u8] = b"next cluster key";
+const THIRD: &[u8] = b"third cluster key";
+
+fn ring(current: &[u8], next: Option<&[u8]>) -> Keys {
+    Keys::new(current.to_vec(), next.map(<[u8]>::to_vec)).unwrap()
+}
+
+async fn pair_any(ka: &Keys, kb: &Keys) -> (std::io::Result<Link>, std::io::Result<Link>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = async {
+        let mut last = None;
+        loop {
+            let Ok(Ok((stream, _))) =
+                tokio::time::timeout(Duration::from_secs(2), listener.accept()).await
+            else {
+                break;
+            };
+            match Link::accept_any(kb, stream, 2, "127.0.0.2:2").await {
+                Ok(link) => return Ok(link),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| std::io::Error::other("no connection")))
+    };
+    let client = Link::connect_any(ka, addr, 1, "127.0.0.1:1");
+    let (s, c) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(server, client)
+    })
+    .await
+    .unwrap();
+    (c, s)
+}
 
 async fn pair(ka: &[u8], kb: &[u8]) -> (std::io::Result<Link>, std::io::Result<Link>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -111,6 +145,39 @@ async fn a_wrong_key_fails_both_sides() {
     let (a, b) = pair(KEY, b"other key").await;
     assert!(a.is_err());
     assert!(b.is_err());
+}
+
+#[tokio::test]
+async fn a_ring_accepts_its_current_key() {
+    let (c, s) = pair_any(&Keys::single(KEY.to_vec()), &ring(KEY, Some(NEXT))).await;
+    let (mut c, mut s) = (c.unwrap(), s.unwrap());
+    c.send(&Msg::Lose(1)).await.unwrap();
+    assert!(matches!(s.recv().await.unwrap(), Msg::Lose(1)));
+    assert_eq!(c.peer(), (2, "127.0.0.2:2"));
+    assert_eq!(s.peer(), (1, "127.0.0.1:1"));
+}
+
+#[tokio::test]
+async fn a_ring_accepts_its_next_key() {
+    let (c, s) = pair_any(&Keys::single(NEXT.to_vec()), &ring(KEY, Some(NEXT))).await;
+    let (mut c, mut s) = (c.unwrap(), s.unwrap());
+    s.send(&Msg::Lose(2)).await.unwrap();
+    assert!(matches!(c.recv().await.unwrap(), Msg::Lose(2)));
+}
+
+#[tokio::test]
+async fn an_initiator_with_a_ring_reaches_a_peer_that_only_has_the_next_key() {
+    let (c, s) = pair_any(&ring(KEY, Some(NEXT)), &Keys::single(NEXT.to_vec())).await;
+    let (mut c, mut s) = (c.unwrap(), s.unwrap());
+    c.send(&Msg::Lose(3)).await.unwrap();
+    assert!(matches!(s.recv().await.unwrap(), Msg::Lose(3)));
+}
+
+#[tokio::test]
+async fn a_ring_refuses_a_node_with_a_third_key() {
+    let (c, s) = pair_any(&Keys::single(THIRD.to_vec()), &ring(KEY, Some(NEXT))).await;
+    assert!(c.is_err());
+    assert!(s.is_err());
 }
 
 #[tokio::test]

@@ -5,6 +5,7 @@ pub mod cluster;
 pub mod filter;
 pub mod group;
 pub mod ids;
+pub mod keys;
 pub mod lease;
 pub mod names;
 pub mod push;

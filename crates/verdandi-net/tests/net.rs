@@ -3,10 +3,12 @@ use std::time::Duration;
 use raft::eraftpb::{Entry, Message};
 use tokio::sync::mpsc::Receiver;
 use tokio::time::{sleep, timeout};
+use verdandi_core::keys::Keys;
 use verdandi_net::{Net, Wire};
 use verdandi_node::Msg;
 
 const KEY: &[u8] = b"cluster key";
+const NEXT: &[u8] = b"next cluster key";
 const BOUND: Duration = Duration::from_secs(10);
 
 type Rx = Receiver<(u64, Wire, Msg)>;
@@ -18,6 +20,10 @@ const W: Wire = Wire {
 
 async fn node(id: u64) -> (Net, Rx) {
     Net::start(KEY, "127.0.0.1:0", id).await.unwrap()
+}
+
+async fn node_keys(keys: Keys, id: u64) -> (Net, Rx) {
+    Net::start_keys(keys, "127.0.0.1:0", id).await.unwrap()
 }
 
 async fn until(what: &str, f: impl Fn() -> bool) {
@@ -46,6 +52,19 @@ async fn two_nets_deliver_both_ways() {
     until("b linked to a", || b.linked(1)).await;
     b.send(1, Msg::Lose(6), W);
     assert!(matches!(got(&mut ra).await, (2, Msg::Lose(6))));
+}
+
+#[tokio::test]
+async fn a_net_on_a_ring_links_to_a_node_on_the_current_or_next_key() {
+    let (a, mut ra) = node_keys(Keys::single(KEY.to_vec()), 1).await;
+    let (b, mut rb) = node_keys(Keys::new(KEY.to_vec(), Some(NEXT.to_vec())).unwrap(), 2).await;
+    let (c, _rc) = node_keys(Keys::single(NEXT.to_vec()), 3).await;
+    b.connect(1, a.addr());
+    b.send(1, Msg::Lose(1), W);
+    assert!(matches!(got(&mut ra).await, (2, Msg::Lose(1))));
+    c.connect(2, b.addr());
+    c.send(2, Msg::Lose(2), W);
+    assert!(matches!(got(&mut rb).await, (3, Msg::Lose(2))));
 }
 
 #[tokio::test]

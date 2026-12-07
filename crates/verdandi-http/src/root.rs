@@ -235,6 +235,12 @@ pub async fn root(
                 .to_owned(),
         );
     }
+    if cluster.is_some_and(|c| c.rotation().is_some()) {
+        warnings.push(
+            "key rotation is in progress: the backup namespace stays on the current key until the next key is promoted"
+                .to_owned(),
+        );
+    }
     let (live, floor) = scale(cluster);
     let (heavy, full) = pressure(cluster);
     let until_full = [time_until_full_s, full].into_iter().flatten().min();
