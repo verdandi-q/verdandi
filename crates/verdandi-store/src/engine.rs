@@ -4786,6 +4786,7 @@ mod tests {
                     Some(Push {
                         url: "https://hooks.example/x".to_owned(),
                         token: Some("t".to_owned()),
+                        secret: None,
                     }),
                 )
                 .await
@@ -4867,6 +4868,7 @@ mod tests {
                     Some(Push {
                         url: "https://hooks.example/x".to_owned(),
                         token: Some("t".to_owned()),
+                        secret: None,
                     }),
                 )
                 .await
@@ -4878,6 +4880,7 @@ mod tests {
                     Push {
                         url: "https://hooks.example/x".to_owned(),
                         token: Some("t".to_owned()),
+                        secret: None,
                     }
                 )])
             );

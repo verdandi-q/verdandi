@@ -523,6 +523,17 @@ async fn root_drops_a_forgotten_group_and_keeps_a_deleted_stream_listed_until_co
 }
 
 #[tokio::test]
+async fn guide_groups_section_names_the_signature_header() {
+    let (_dir, node) = boot().await;
+    let text = guide(&node).await;
+    assert!(
+        text.contains("X-Verdandi-Signature"),
+        "the guide lacks the signature header"
+    );
+    node.stop().await;
+}
+
+#[tokio::test]
 async fn root_gives_the_guide_for_text_plain_or_html_without_json_and_json_otherwise() {
     let (_dir, node) = boot().await;
     let cases = [

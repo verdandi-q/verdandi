@@ -646,6 +646,44 @@ fn a_node_that_loses_to_another_cluster_exits_1_and_the_winner_keeps_running() {
 }
 
 #[test]
+fn the_binary_prints_its_version() {
+    let _port = port();
+    let dir = scratch();
+    let child = Command::new(env!("CARGO_BIN_EXE_verdandi"))
+        .arg("--version")
+        .current_dir(dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn the binary");
+    let mut running = Running(child);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = running.0.try_wait().expect("try wait") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            running.0.kill().ok();
+            running.0.wait().ok();
+            panic!("the binary did not exit within 10 s for --version");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut text = String::new();
+    running
+        .0
+        .stdout
+        .take()
+        .expect("stdout")
+        .read_to_string(&mut text)
+        .expect("read stdout");
+    let expected = format!("verdandi {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(text, expected, "status {status}");
+    assert!(status.success(), "{status}");
+}
+
+#[test]
 fn keygen_prints_a_key_that_passes_key_ok_and_the_matching_admin_token() {
     let out = Command::new(env!("CARGO_BIN_EXE_verdandi"))
         .arg("keygen")

@@ -3414,6 +3414,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "verdandi-ctl"
+version = "0.1.0"
+dependencies = [
+ "reqwest",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "verdandi-core",
+ "verdandi-http",
+ "verdandi-store",
+]
+
+[[package]]
 name = "verdandi-http"
 version = "0.1.0"
 dependencies = [

@@ -15,6 +15,7 @@ const REDRIVE: u8 = 7;
 const KEY: u8 = 8;
 const DAMAGE: u8 = 9;
 const CONFIG: u8 = 10;
+const CONFIG2: u8 = 11;
 
 const DELAY: u8 = 1;
 const EXPIRE: u8 = 2;
@@ -416,7 +417,11 @@ fn put_control(out: &mut Vec<u8>, control: &Control) {
             filter,
             push,
         }) => {
-            out.push(CONFIG);
+            let tag = match push {
+                Some(p) if p.secret.is_some() => CONFIG2,
+                _ => CONFIG,
+            };
+            out.push(tag);
             put_str16(out, group);
             put_u32(out, *counter);
             put_u64(out, *incarnation);
@@ -426,6 +431,9 @@ fn put_control(out: &mut Vec<u8>, control: &Control) {
                     out.push(1);
                     put_str16(out, &p.url);
                     put_opt_str16(out, &p.token);
+                    if tag == CONFIG2 {
+                        put_opt_str16(out, &p.secret);
+                    }
                 }
                 None => out.push(0),
             }
@@ -663,17 +671,23 @@ impl<'a> Reader<'a> {
                 stream: self.name()?,
                 up_to: self.id()?,
             },
-            CONFIG => Record::Config {
+            tag @ (CONFIG | CONFIG2) => Record::Config {
                 group: self.name()?,
                 counter: self.u32()?,
                 incarnation: self.u64()?,
                 filter: self.opt_str16()?,
                 push: match self.u8()? {
                     0 => None,
-                    1 => Some(Push {
-                        url: self.str16()?,
-                        token: self.opt_str16()?,
-                    }),
+                    1 => {
+                        let url = self.str16()?;
+                        let token = self.opt_str16()?;
+                        let secret = if tag == CONFIG2 {
+                            self.opt_str16()?
+                        } else {
+                            None
+                        };
+                        Some(Push { url, token, secret })
+                    }
                     _ => return Err(Malformed),
                 },
             },
@@ -808,6 +822,7 @@ mod tests {
                 push: Some(Push {
                     url: "https://hooks.example/x".to_owned(),
                     token: Some("bearer".to_owned()),
+                    secret: Some("s3cret".to_owned()),
                 }),
             },
         ]
@@ -932,6 +947,7 @@ mod tests {
                 push: Some(Push {
                     url: "https://hooks.example/send".to_owned(),
                     token: Some("bearer".to_owned()),
+                    secret: None,
                 }),
             },
             Record::Config {
@@ -942,6 +958,7 @@ mod tests {
                 push: Some(Push {
                     url: "http://hooks.example/send".to_owned(),
                     token: None,
+                    secret: None,
                 }),
             },
         ];
@@ -978,5 +995,58 @@ mod tests {
         let mut unknown = body.clone();
         unknown.push(0xee);
         assert_eq!(decode(&unknown).err(), Some(Malformed));
+    }
+
+    fn config_push(secret: Option<String>) -> Record {
+        Record::Config {
+            group: "billing".to_owned(),
+            counter: 5,
+            incarnation: 6,
+            filter: Some("stream = 's'".to_owned()),
+            push: Some(Push {
+                url: "https://hooks.example/send".to_owned(),
+                token: Some("bearer".to_owned()),
+                secret,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_config_with_a_secret_round_trips() {
+        let record = config_push(Some("s3cret".to_owned()));
+        let (body, _) = encode(&[], &[Control::Record(record.clone())]);
+        assert_eq!(body[4], CONFIG2);
+        assert_eq!(decode(&body).unwrap().controls, [Control::Record(record)]);
+    }
+
+    #[test]
+    fn a_config_without_a_secret_keeps_the_original_tag_and_bytes() {
+        let record = config_push(None);
+        let (body, _) = encode(&[], &[Control::Record(record.clone())]);
+        assert_eq!(body[4], CONFIG);
+        let expected = [
+            0, 0, 0, 0, 10, 7, 0, 98, 105, 108, 108, 105, 110, 103, 5, 0, 0, 0, 6, 0, 0, 0, 0, 0,
+            0, 0, 1, 12, 0, 115, 116, 114, 101, 97, 109, 32, 61, 32, 39, 115, 39, 1, 26, 0, 104,
+            116, 116, 112, 115, 58, 47, 47, 104, 111, 111, 107, 115, 46, 101, 120, 97, 109, 112,
+            108, 101, 47, 115, 101, 110, 100, 1, 6, 0, 98, 101, 97, 114, 101, 114,
+        ];
+        assert_eq!(body, expected);
+        let decoded = decode(&body).unwrap();
+        let Control::Record(Record::Config {
+            push: Some(push), ..
+        }) = &decoded.controls[0]
+        else {
+            panic!("expected a config record with a push target");
+        };
+        assert_eq!(push.secret, None);
+        assert_eq!(decoded.controls, [Control::Record(record)]);
+    }
+
+    #[test]
+    fn a_truncated_config2_record_is_malformed() {
+        let record = config_push(Some("s3cret".to_owned()));
+        let (body, _) = encode(&[], &[Control::Record(record)]);
+        assert_eq!(body[4], CONFIG2);
+        assert_eq!(decode(&body[..body.len() - 1]).err(), Some(Malformed));
     }
 }

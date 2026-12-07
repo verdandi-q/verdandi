@@ -22,7 +22,7 @@ use verdandi_store::engine::{DRAIN_S, Handle};
 
 const PUT_BODY: &str = r#"send {"from": time, "-7d", "now" or a message id} to replay, or {"redrive": "dead"} to deliver dead letters again"#;
 
-const PATCH_BODY: &str = r#"change the stored filter or push target: {"where": "value.total > 100"}, {"push": "https://example.com/hook", "token": "s3cret"}, or {"where": null} to clear. An absent key keeps the stored value"#;
+const PATCH_BODY: &str = r#"change the stored filter, push target or push secret: {"where": "value.total > 100"}, {"push": "https://example.com/hook", "token": "s3cret", "secret": "s3cret"}, or {"where": null} to clear. An absent key keeps the stored value"#;
 
 const FILTER_GRAMMAR: &str = r#"the filter grammar: comparisons such as value.total > 100, joined by and, or, not and parentheses; ~ means contains"#;
 
@@ -32,6 +32,8 @@ const PUSH_REFUSED_NEXT: &str = r#"the address is not allowed: give push as an o
 
 const TOKEN_NEXT: &str =
     r#"give push and token together: {"push": "https://example.com/hook", "token": "s3cret"}"#;
+
+const SECRET_NEXT: &str = r#"give a secret with a push target, as 1 to 256 bytes: {"push": "https://example.com/hook", "secret": "s3cret"}"#;
 
 #[derive(Deserialize, ToSchema)]
 #[schema(as = GroupPatch)]
@@ -43,6 +45,8 @@ struct PatchBody {
     push: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_some")]
     token: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    secret: Option<Option<String>>,
 }
 
 fn deserialize_some<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
@@ -66,6 +70,7 @@ fn config_json(config: &Config) -> serde_json::Value {
         "where": config.filter,
         "push": config.push.as_ref().map(|push| push.url.clone()),
         "token": config.push.as_ref().is_some_and(|push| push.token.is_some()),
+        "secret": config.push.as_ref().is_some_and(|push| push.secret.is_some()),
     })
 }
 
@@ -122,6 +127,8 @@ pub(crate) struct Progress {
     filter: Option<String>,
     push: Option<String>,
     token: bool,
+    #[graphql(skip)]
+    secret: bool,
 }
 
 pub(crate) async fn progress(handle: &Handle, group: String) -> Result<Progress, Fail> {
@@ -150,6 +157,10 @@ pub(crate) async fn progress(handle: &Handle, group: String) -> Result<Progress,
             .push
             .as_ref()
             .is_some_and(|push| push.token.is_some()),
+        secret: config
+            .push
+            .as_ref()
+            .is_some_and(|push| push.secret.is_some()),
     })
 }
 
@@ -159,7 +170,7 @@ pub(crate) async fn progress(handle: &Handle, group: String) -> Result<Progress,
     summary = "Show the count of work of a group",
     params(("group" = String, Path, description = "The group name")),
     responses(
-        (status = 200, description = "The counts", body = Object, example = json!({"pending": 0, "in_flight": 0, "dead": 0, "oldest_age_s": 0.0, "drain_rate": 0.0, "desired_consumers": 0, "provisional": false, "where": null, "push": null, "token": false})),
+        (status = 200, description = "The counts", body = Object, example = json!({"pending": 0, "in_flight": 0, "dead": 0, "oldest_age_s": 0.0, "drain_rate": 0.0, "desired_consumers": 0, "provisional": false, "where": null, "push": null, "token": false, "secret": false})),
         (status = 400, description = "The request is not valid", body = ErrorBody),
         (status = 403, description = "The Host is not an IP address or localhost", body = ErrorBody),
         (status = 404, description = "The group does not exist", body = ErrorBody),
@@ -231,7 +242,7 @@ pub async fn put(
     params(("group" = String, Path, description = "The group name")),
     request_body = PatchBody,
     responses(
-        (status = 200, description = "The stored config", body = Object, example = json!({"where": "value.total > 100", "push": "https://example.com/hook", "token": true})),
+        (status = 200, description = "The stored config", body = Object, example = json!({"where": "value.total > 100", "push": "https://example.com/hook", "token": true, "secret": true})),
         (status = 400, description = "The request is not valid", body = ErrorBody),
         (status = 403, description = "A cross-origin or non-local request", body = ErrorBody),
         (status = 404, description = "The group does not exist", body = ErrorBody),
@@ -283,10 +294,14 @@ pub async fn patch(
         None => stored.filter.clone(),
     };
     let mut push = match &request.push {
-        Some(Some(url)) => Some(Push {
-            url: url.clone(),
-            token: None,
-        }),
+        Some(Some(url)) => {
+            let kept = stored.push.as_ref().filter(|push| &push.url == url);
+            Some(Push {
+                url: url.clone(),
+                token: kept.and_then(|push| push.token.clone()),
+                secret: kept.and_then(|push| push.secret.clone()),
+            })
+        }
         Some(None) => None,
         None => stored.push.clone(),
     };
@@ -295,6 +310,19 @@ pub async fn patch(
             (Some(token), Some(target)) => target.token = Some(token.clone()),
             (None, Some(target)) => target.token = None,
             (Some(_), None) => return Err(Fail::bad("token needs a push target", TOKEN_NEXT)),
+            (None, None) => {}
+        }
+    }
+    if let Some(secret) = &request.secret {
+        match (secret, push.as_mut()) {
+            (Some(text), Some(target)) => {
+                if !(1..=256).contains(&text.len()) {
+                    return Err(Fail::bad("secret must be 1 to 256 bytes", SECRET_NEXT));
+                }
+                target.secret = Some(text.clone());
+            }
+            (None, Some(target)) => target.secret = None,
+            (Some(_), None) => return Err(Fail::bad("secret needs a push target", SECRET_NEXT)),
             (None, None) => {}
         }
     }

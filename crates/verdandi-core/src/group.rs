@@ -43,6 +43,7 @@ pub(crate) struct Failure {
 pub struct Push {
     pub url: String,
     pub token: Option<String>,
+    pub secret: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1045,6 +1046,7 @@ mod tests {
             push: url.map(|url| Push {
                 url: url.to_owned(),
                 token: None,
+                secret: None,
             }),
         }
     }
@@ -1994,6 +1996,7 @@ mod tests {
                 Some(Push {
                     url: "https://hooks.example/x".to_owned(),
                     token: Some("t".to_owned()),
+                    secret: None,
                 }),
             )
             .unwrap();
@@ -2042,6 +2045,7 @@ mod tests {
                 Some(Push {
                     url: "https://x".to_owned(),
                     token: None,
+                    secret: None,
                 }),
             )
             .unwrap();
@@ -2067,6 +2071,7 @@ mod tests {
                 Some(Push {
                     url: "https://x".to_owned(),
                     token: None,
+                    secret: None,
                 }),
             )
             .unwrap();
@@ -2078,6 +2083,7 @@ mod tests {
                 push: Some(Push {
                     url: "https://x".to_owned(),
                     token: None,
+                    secret: None,
                 }),
             })
         );
@@ -2110,6 +2116,7 @@ mod tests {
                 push: Some(Push {
                     url: "https://k".to_owned(),
                     token: Some("k-t".to_owned()),
+                    secret: None,
                 }),
             },
             4,
@@ -2123,6 +2130,7 @@ mod tests {
                 push: Some(Push {
                     url: "https://g".to_owned(),
                     token: None,
+                    secret: None,
                 }),
             },
             5,
@@ -2135,6 +2143,7 @@ mod tests {
                     Push {
                         url: "https://g".to_owned(),
                         token: None,
+                        secret: None,
                     }
                 ),
                 (
@@ -2142,6 +2151,7 @@ mod tests {
                     Push {
                         url: "https://k".to_owned(),
                         token: Some("k-t".to_owned()),
+                        secret: None,
                     }
                 ),
             ]

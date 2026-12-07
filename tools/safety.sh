@@ -91,6 +91,7 @@ guard() {
   shift
   exec 9>"$TOOLS/.heavy.lock"
   flock 9
+  export VERDANDI_SAFETY_HEAVY=1
   cooldown
   cf=$(c_free) hg=$(host_growth) sp=$(spike_usage)
   if (( cf < C_FLOOR || hg > HOST_CAP || sp > SPIKE_CAP )); then

@@ -93,13 +93,13 @@ async fn provisional_group_counts_pending_in_flight_and_oldest_age_until_the_fir
     assert_eq!(leased.status, StatusCode::OK, "{}", leased.body);
     assert_eq!(
         leased.body,
-        json!({"pending": 1, "in_flight": 2, "dead": 0, "oldest_age_s": 5.0, "drain_rate": 0.0, "desired_consumers": 1, "provisional": true, "where": null, "push": null, "token": false})
+        json!({"pending": 1, "in_flight": 2, "dead": 0, "oldest_age_s": 5.0, "drain_rate": 0.0, "desired_consumers": 1, "provisional": true, "where": null, "push": null, "token": false, "secret": false})
     );
     let acked = settle(&node, &receipt(&first), json!({"ack": [published[0]]})).await;
     assert_eq!(acked.status, StatusCode::OK);
     assert_eq!(
         stats(&node, "g").await.body,
-        json!({"pending": 1, "in_flight": 1, "dead": 0, "oldest_age_s": 5.0, "drain_rate": 1.0 / 60.0, "desired_consumers": 1, "provisional": false, "where": null, "push": null, "token": false})
+        json!({"pending": 1, "in_flight": 1, "dead": 0, "oldest_age_s": 5.0, "drain_rate": 1.0 / 60.0, "desired_consumers": 1, "provisional": false, "where": null, "push": null, "token": false, "secret": false})
     );
     node.stop().await;
 }
@@ -254,7 +254,7 @@ async fn replay_two_at_once_settle_on_one_winner() {
     );
     assert_eq!(
         stats(&node, "g").await.body,
-        json!({"pending": 0, "in_flight": 0, "dead": 0, "oldest_age_s": 0.0, "drain_rate": 2.0 / 60.0, "desired_consumers": 0, "provisional": false, "where": null, "push": null, "token": false})
+        json!({"pending": 0, "in_flight": 0, "dead": 0, "oldest_age_s": 0.0, "drain_rate": 2.0 / 60.0, "desired_consumers": 0, "provisional": false, "where": null, "push": null, "token": false, "secret": false})
     );
     node.stop().await;
 }
@@ -314,7 +314,7 @@ async fn redrive_delivers_dead_copies_again_and_a_second_death_lands_in_the_same
     assert_eq!(buried.status, StatusCode::OK, "{}", buried.body);
     assert_eq!(
         stats(&node, "g").await.body,
-        json!({"pending": 0, "in_flight": 0, "dead": 1, "oldest_age_s": 0.0, "drain_rate": 1.0 / 60.0, "desired_consumers": 0, "provisional": false, "where": null, "push": null, "token": false})
+        json!({"pending": 0, "in_flight": 0, "dead": 1, "oldest_age_s": 0.0, "drain_rate": 1.0 / 60.0, "desired_consumers": 0, "provisional": false, "where": null, "push": null, "token": false, "secret": false})
     );
     let copies = dead_copies(&node, "s.dead.g", "probe1").await;
     assert_eq!(copies.len(), 1);
@@ -547,7 +547,7 @@ async fn group_stats_age_follows_the_oldest_unacked_message_and_a_stream_delete_
     assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.body);
     assert_eq!(
         stats(&node, "g").await.body,
-        json!({"pending": 0, "in_flight": 0, "dead": 0, "oldest_age_s": 0.0, "drain_rate": 1.0 / 60.0, "desired_consumers": 0, "provisional": false, "where": null, "push": null, "token": false})
+        json!({"pending": 0, "in_flight": 0, "dead": 0, "oldest_age_s": 0.0, "drain_rate": 1.0 / 60.0, "desired_consumers": 0, "provisional": false, "where": null, "push": null, "token": false, "secret": false})
     );
     node.stop().await;
 }
@@ -601,7 +601,7 @@ async fn patch_where_filters_the_take() {
     assert_eq!(stored.status, StatusCode::OK, "{}", stored.body);
     assert_eq!(
         stored.body,
-        json!({"where": "value.n > 1", "push": null, "token": false})
+        json!({"where": "value.n > 1", "push": null, "token": false, "secret": false})
     );
     let got = take(&node, "/s/s?group=g&limit=100").await;
     assert_eq!(taken(&got), published[1..]);
@@ -621,7 +621,7 @@ async fn patch_stores_push_and_token_but_never_echoes_the_token() {
     assert_eq!(pushed.status, StatusCode::OK, "{}", pushed.body);
     assert_eq!(
         pushed.body,
-        json!({"where": null, "push": "https://example.com/hook", "token": false})
+        json!({"where": null, "push": "https://example.com/hook", "token": false, "secret": false})
     );
     let tokened = patch(&node, "g", r#"{"token":"s3cret"}"#).await;
     assert_eq!(tokened.status, StatusCode::OK, "{}", tokened.body);
@@ -641,6 +641,164 @@ async fn patch_stores_push_and_token_but_never_echoes_the_token() {
         "{}",
         shown.body
     );
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn patch_stores_a_secret_but_never_echoes_it() {
+    let (_dir, node) = boot().await;
+    put(&node, "g", r#"{"from":"-1d"}"#).await;
+    call(node.post("/s/s", "1")).await;
+    let stored = patch(
+        &node,
+        "g",
+        r#"{"push":"https://example.com/hook","secret":"s3cret"}"#,
+    )
+    .await;
+    assert_eq!(stored.status, StatusCode::OK, "{}", stored.body);
+    assert_eq!(stored.body["push"], json!("https://example.com/hook"));
+    assert_eq!(stored.body["secret"], json!(true));
+    assert!(
+        !String::from_utf8_lossy(&stored.bytes).contains("s3cret"),
+        "{}",
+        stored.body
+    );
+    let shown = stats(&node, "g").await;
+    assert_eq!(shown.status, StatusCode::OK, "{}", shown.body);
+    assert_eq!(shown.body["push"], json!("https://example.com/hook"));
+    assert_eq!(shown.body["secret"], json!(true));
+    assert!(
+        !String::from_utf8_lossy(&shown.bytes).contains("s3cret"),
+        "{}",
+        shown.body
+    );
+    let cleared = patch(&node, "g", r#"{"secret":null}"#).await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    assert_eq!(cleared.body["secret"], json!(false));
+    let reset = patch(&node, "g", r#"{"secret":"again"}"#).await;
+    assert_eq!(reset.status, StatusCode::OK, "{}", reset.body);
+    assert_eq!(reset.body["secret"], json!(true));
+    let kept = patch(&node, "g", r#"{}"#).await;
+    assert_eq!(kept.status, StatusCode::OK, "{}", kept.body);
+    assert_eq!(kept.body["secret"], json!(true));
+    assert!(
+        !String::from_utf8_lossy(&kept.bytes).contains("again"),
+        "{}",
+        kept.body
+    );
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn patch_refuses_a_secret_without_a_push_target_or_outside_one_to_256_bytes() {
+    let (_dir, node) = boot().await;
+    put(&node, "g", r#"{"from":"-1d"}"#).await;
+    call(node.post("/s/s", "1")).await;
+    for body in [
+        json!({"secret": "x"}).to_string(),
+        json!({"secret": ""}).to_string(),
+        json!({"secret": "a".repeat(257)}).to_string(),
+    ] {
+        let reply = patch(&node, "g", &body).await;
+        refused(&reply, StatusCode::BAD_REQUEST);
+        let next = reply.body["next"].as_str().expect("next");
+        assert!(next.contains("secret"), "{body}: {next}");
+    }
+    let pushed = patch(&node, "g", r#"{"push":"https://example.com/hook"}"#).await;
+    assert_eq!(pushed.status, StatusCode::OK, "{}", pushed.body);
+    let longest = patch(&node, "g", &json!({"secret": "a".repeat(256)}).to_string()).await;
+    assert_eq!(longest.status, StatusCode::OK, "{}", longest.body);
+    assert_eq!(longest.body["secret"], json!(true));
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn changing_the_push_url_without_a_secret_clears_the_stored_secret() {
+    let (_dir, node) = boot().await;
+    put(&node, "g", r#"{"from":"-1d"}"#).await;
+    call(node.post("/s/s", "1")).await;
+    let first = patch(
+        &node,
+        "g",
+        r#"{"push":"https://example.com/hook","secret":"s3cret"}"#,
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    assert_eq!(first.body["secret"], json!(true));
+    let moved = patch(&node, "g", r#"{"push":"https://example.com/other"}"#).await;
+    assert_eq!(moved.status, StatusCode::OK, "{}", moved.body);
+    assert_eq!(moved.body["push"], json!("https://example.com/other"));
+    assert_eq!(moved.body["secret"], json!(false));
+    assert_eq!(stats(&node, "g").await.body["secret"], json!(false));
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn re_sending_the_same_push_url_keeps_the_stored_token_and_secret() {
+    let (_dir, node) = boot().await;
+    put(&node, "g", r#"{"from":"-1d"}"#).await;
+    call(node.post("/s/s", "1")).await;
+    let url = "https://example.com/hook";
+    let first = patch(
+        &node,
+        "g",
+        &json!({"push": url, "token": "t", "secret": "s"}).to_string(),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    assert_eq!(first.body["token"], json!(true));
+    assert_eq!(first.body["secret"], json!(true));
+    let again = patch(
+        &node,
+        "g",
+        &json!({"push": url, "where": "value.n > 1"}).to_string(),
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(again.body["push"], json!(url));
+    assert_eq!(again.body["token"], json!(true));
+    assert_eq!(again.body["secret"], json!(true));
+    let moved = patch(&node, "g", r#"{"push":"https://example.com/other"}"#).await;
+    assert_eq!(moved.status, StatusCode::OK, "{}", moved.body);
+    assert_eq!(moved.body["token"], json!(false));
+    assert_eq!(moved.body["secret"], json!(false));
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn patch_with_a_push_and_a_secret_sets_both_in_one_request() {
+    let (_dir, node) = boot().await;
+    put(&node, "g", r#"{"from":"-1d"}"#).await;
+    call(node.post("/s/s", "1")).await;
+    let stored = patch(
+        &node,
+        "g",
+        r#"{"push":"https://example.com/hook","secret":"s"}"#,
+    )
+    .await;
+    assert_eq!(stored.status, StatusCode::OK, "{}", stored.body);
+    assert_eq!(stored.body["push"], json!("https://example.com/hook"));
+    assert_eq!(stored.body["secret"], json!(true));
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn patch_of_only_a_token_keeps_the_stored_secret() {
+    let (_dir, node) = boot().await;
+    put(&node, "g", r#"{"from":"-1d"}"#).await;
+    call(node.post("/s/s", "1")).await;
+    let first = patch(
+        &node,
+        "g",
+        r#"{"push":"https://example.com/hook","secret":"s"}"#,
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    let tokened = patch(&node, "g", r#"{"token":"t"}"#).await;
+    assert_eq!(tokened.status, StatusCode::OK, "{}", tokened.body);
+    assert_eq!(tokened.body["push"], json!("https://example.com/hook"));
+    assert_eq!(tokened.body["token"], json!(true));
+    assert_eq!(tokened.body["secret"], json!(true));
     node.stop().await;
 }
 
@@ -729,7 +887,7 @@ async fn patch_null_clears_the_filter_and_the_take_hands_the_rest() {
     assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
     assert_eq!(
         cleared.body,
-        json!({"where": null, "push": null, "token": false})
+        json!({"where": null, "push": null, "token": false, "secret": false})
     );
     let second = take(&node, "/s/s?group=g&limit=1").await;
     assert_eq!(taken(&second), b);

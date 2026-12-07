@@ -48,7 +48,7 @@ up() {
     done
   } >"$WORK/kind.yaml"
   "$kind" delete cluster --name "$NAME" >/dev/null 2>&1 || true
-  docker build -f "$ROOT/deploy/Dockerfile" -t verdandi:row09 "$ROOT"
+  docker build -f "$ROOT/deploy/Dockerfile" --build-arg VERSION=row09 -t verdandi:row09 "$ROOT"
   docker tag verdandi:row09 verdandi:row09b
   "$kind" create cluster --name "$NAME" --config "$WORK/kind.yaml" --wait 180s
   "$kind" load docker-image verdandi:row09 verdandi:row09b --name "$NAME"

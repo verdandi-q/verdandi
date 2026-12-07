@@ -123,6 +123,13 @@ Store a filter or a push target for the group. An absent key keeps the stored va
   curl -X PATCH -d '{"where":"value.total > 100"}' http://{host}/g/billing
 A message that does not match the filter is never handed to the group.
 PATCH also stores push. The reply and this call show push as the URL and token as true or false, never the token itself.
+PATCH stores a push secret too. Give it with the push target. The secret is 1 to 256 bytes.
+  curl -X PATCH -d '{"push":"https://example.com/hook","secret":"s3cret"}' http://{host}/g/billing
+The reply and this call show secret as true or false, never the secret itself.
+Changing push without a secret clears the old secret. A PATCH with no secret keeps it, and null clears it.
+A push with a secret carries this header:
+  X-Verdandi-Signature: t=<unix-seconds>,v1=<lowercase hex HMAC-SHA256(secret, "<t>.<body>")>
+Sign the decimal timestamp, one dot, and the exact POST body. Reject a timestamp more than 300 seconds from your clock.
 Forget the group:
   curl -X DELETE http://{host}/g/billing
 

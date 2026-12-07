@@ -106,8 +106,13 @@ fn keygen() -> anyhow::Result<()> {
 }
 
 fn main() -> anyhow::Result<()> {
-    if std::env::args().nth(1).as_deref() == Some("keygen") {
-        return keygen();
+    match std::env::args().nth(1).as_deref() {
+        Some("keygen") => return keygen(),
+        Some("--version" | "-V") => {
+            println!("verdandi {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        _ => {}
     }
     let cluster = cluster()?;
     let backup = backup(cluster.as_ref())?;

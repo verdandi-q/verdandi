@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use c6::Cluster;
 use reqwest::header::CONTENT_TYPE;
@@ -123,16 +123,16 @@ async fn one_request(stream: &mut TcpStream) -> Option<Hit> {
         }
         headers.push((name, value));
     }
-    let rest = bytes.split_off(head + 4);
-    let mut body = String::from_utf8_lossy(&rest).into_owned();
-    while body.len() < length {
+    let mut rest = bytes.split_off(head + 4);
+    while rest.len() < length {
         let got = stream.read(&mut chunk).await.ok()?;
         if got == 0 {
             return None;
         }
-        body.push_str(&String::from_utf8_lossy(&chunk[..got]));
+        rest.extend_from_slice(&chunk[..got]);
     }
-    body.truncate(length);
+    rest.truncate(length);
+    let body = String::from_utf8_lossy(&rest).into_owned();
     Some(Hit {
         path,
         headers,
@@ -162,6 +162,43 @@ fn hooked(records: &Records) -> Vec<Hit> {
         .collect()
 }
 
+fn header_time(header: &str) -> Option<u64> {
+    let (time, _) = header.split_once(",v1=")?;
+    time.strip_prefix("t=")?.parse().ok()
+}
+
+fn assert_signed(records: &Records) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("a clock after the epoch")
+        .as_secs();
+    let seen = records
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|hit| !hit.body.is_empty())
+        .inspect(|hit| {
+            let header = hit
+                .headers
+                .iter()
+                .find(|(key, _)| key == "x-verdandi-signature")
+                .map(|(_, value)| value.as_str())
+                .unwrap_or_else(|| panic!("a pushed batch carried no signature header: {hit:?}"));
+            let t = header_time(header)
+                .unwrap_or_else(|| panic!("the signature header has no timestamp: {header}"));
+            assert!(
+                verdandi_core::push::verify(b"push-secret", header, hit.body.as_bytes(), t),
+                "the signature did not verify at its own timestamp {t}: {hit:?}"
+            );
+            assert!(
+                t.abs_diff(now) <= verdandi_core::push::WINDOW_S,
+                "the signature timestamp {t} is stale against the clock {now}: {hit:?}"
+            );
+        })
+        .count();
+    assert!(seen > 0, "no signed delivery was recorded");
+}
+
 fn ids(body: &str) -> BTreeSet<String> {
     let batch = serde_json::from_str::<Value>(body).unwrap_or(Value::Null);
     batch["messages"]
@@ -184,6 +221,10 @@ fn ids_with_n(body: &str, n: u64) -> Vec<String> {
 }
 
 async fn publish(c: &Cluster, n: u64) -> String {
+    publish_with(c, n, "").await
+}
+
+async fn publish_with(c: &Cluster, n: u64, extra: &str) -> String {
     let started = Instant::now();
     loop {
         let reply = c
@@ -191,7 +232,7 @@ async fn publish(c: &Cluster, n: u64) -> String {
             .post(format!("{}/s/s", c.lb))
             .header(CONTENT_TYPE, "application/json")
             .header("Idempotency-Key", format!("push-{n}"))
-            .body(format!("{{\"n\":{n}}}"))
+            .body(format!("{{\"n\":{n}{extra}}}"))
             .send()
             .await
             .expect("publish to stream s");
@@ -289,7 +330,10 @@ async fn push_delivers_matches_acks_a_nack_and_dead_letters_to_a_real_target() {
         &c.http,
         Method::PATCH,
         format!("{base}/g/pushy"),
-        Some(json!({"where": "value.n > 1", "push": hook, "token": "s3cret"}).to_string()),
+        Some(
+            json!({"where": "value.n > 1", "push": hook, "token": "s3cret", "secret": "push-secret"})
+                .to_string(),
+        ),
         60,
         "PATCH /g/pushy",
     )
@@ -303,11 +347,25 @@ async fn push_delivers_matches_acks_a_nack_and_dead_letters_to_a_real_target() {
         !config.to_string().contains("s3cret"),
         "the config reply echoed the token: {config}"
     );
+    assert_eq!(
+        config["secret"],
+        json!(true),
+        "the config reply does not confirm the secret: {config}"
+    );
+    assert!(
+        !config.to_string().contains("push-secret"),
+        "the config reply echoed the secret: {config}"
+    );
     eprintln!("PUSH config={config}");
 
     let mut published = BTreeMap::new();
     for n in [1u64, 2, 3] {
-        published.insert(n, publish(&c, n).await);
+        let id = if n == 2 {
+            publish_with(&c, n, ",\"s\":\"é\"").await
+        } else {
+            publish(&c, n).await
+        };
+        published.insert(n, id);
     }
     let deadline = Instant::now() + Duration::from_secs(30);
     let recorded = loop {
@@ -376,6 +434,7 @@ async fn push_delivers_matches_acks_a_nack_and_dead_letters_to_a_real_target() {
             "the batch group was wrong: {hit:?}"
         );
     }
+    assert_signed(&records);
 
     publish(&c, 4).await;
     let deadline = Instant::now() + Duration::from_secs(40);
@@ -515,10 +574,49 @@ async fn push_delivers_matches_acks_a_nack_and_dead_letters_to_a_real_target() {
         );
     }
 
+    assert_signed(&records);
+
     eprintln!(
         "PUSH OK delivered={} nacked={} dead={id5} bearer=true",
         acked.load(Relaxed),
         nacks.load(Relaxed)
     );
     c.clean();
+}
+
+#[test]
+#[should_panic(expected = "no signed delivery")]
+fn a_call_with_no_hits_fails() {
+    assert_signed(&Records::default());
+}
+
+#[tokio::test]
+async fn a_body_split_mid_character_is_read_whole() {
+    let listener = TcpListener::bind("127.0.0.9:0")
+        .await
+        .expect("the target address 127.0.0.9:0 must be free");
+    let addr = listener.local_addr().expect("the target address");
+    let body = "{\"s\":\"é\"}";
+    let at = body.find('é').expect("the multibyte character") + 1;
+    let head = format!(
+        "POST /hook HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("a connection");
+        stream.write_all(head.as_bytes()).await.expect("the head");
+        stream
+            .write_all(&body.as_bytes()[..at])
+            .await
+            .expect("the first part");
+        sleep(Duration::from_millis(50)).await;
+        stream
+            .write_all(&body.as_bytes()[at..])
+            .await
+            .expect("the second part");
+    });
+    let mut stream = TcpStream::connect(addr).await.expect("a connection");
+    let hit = one_request(&mut stream).await.expect("one request");
+    assert_eq!(hit.path, "/hook");
+    assert_eq!(hit.body, body);
 }

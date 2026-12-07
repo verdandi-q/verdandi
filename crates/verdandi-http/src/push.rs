@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::value::RawValue;
 use tokio::task::{JoinHandle, JoinSet};
@@ -334,6 +334,14 @@ fn request_of(client: &reqwest::Client, target: &Push, body: String) -> reqwest:
     if let Some(token) = &target.token {
         request = request.bearer_auth(token);
     }
+    if let Some(secret) = &target.secret {
+        let t = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let signature = verdandi_core::push::sign(secret.as_bytes(), t, body.as_bytes());
+        request = request.header("X-Verdandi-Signature", signature);
+    }
     request.body(body)
 }
 
@@ -591,6 +599,7 @@ mod tests {
             let target = Push {
                 url: "http://h/x".to_owned(),
                 token,
+                secret: None,
             };
             let request = request_of(&client, &target, "{}".to_owned())
                 .build()
@@ -608,6 +617,143 @@ mod tests {
             assert_eq!(header(reqwest::header::USER_AGENT), Some("verdandi-push"));
             assert_eq!(header(reqwest::header::AUTHORIZATION), bearer);
         }
+    }
+
+    fn signature_of(request: &reqwest::Request) -> Option<String> {
+        request
+            .headers()
+            .get("X-Verdandi-Signature")
+            .map(|value| value.to_str().expect("a header value").to_owned())
+    }
+
+    fn timestamp_of(header: &str) -> u64 {
+        header
+            .strip_prefix("t=")
+            .and_then(|rest| rest.split_once(",v1="))
+            .map(|(t, _)| t.parse::<u64>().expect("a timestamp"))
+            .expect("t=<seconds>,v1=<hex>")
+    }
+
+    const SIGNED_BODY: &str = "{\"group\":\"g\",\"messages\":[]}";
+
+    fn signed_target(secret: &str) -> Push {
+        Push {
+            url: "http://h/x".to_owned(),
+            token: None,
+            secret: Some(secret.to_owned()),
+        }
+    }
+
+    #[test]
+    fn a_target_with_a_secret_signs_the_exact_body_it_sends() {
+        let client = reqwest::Client::new();
+        let target = signed_target("s3cret");
+        let request = request_of(&client, &target, SIGNED_BODY.to_owned())
+            .build()
+            .expect("a request");
+        let header = signature_of(&request).expect("a signature header");
+        let t = timestamp_of(&header);
+        assert!(verdandi_core::push::verify(
+            b"s3cret",
+            &header,
+            SIGNED_BODY.as_bytes(),
+            t
+        ));
+        assert_eq!(
+            request
+                .body()
+                .and_then(reqwest::Body::as_bytes)
+                .expect("a built body"),
+            SIGNED_BODY.as_bytes()
+        );
+    }
+
+    #[test]
+    fn a_signature_with_the_current_time_verifies() {
+        let client = reqwest::Client::new();
+        let target = signed_target("s3cret");
+        let request = request_of(&client, &target, SIGNED_BODY.to_owned())
+            .build()
+            .expect("a request");
+        let header = signature_of(&request).expect("a signature header");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("the clock after the epoch")
+            .as_secs();
+        assert!(verdandi_core::push::verify(
+            b"s3cret",
+            &header,
+            SIGNED_BODY.as_bytes(),
+            now
+        ));
+    }
+
+    #[test]
+    fn a_signature_fails_with_another_secret_or_a_changed_body() {
+        let client = reqwest::Client::new();
+        let target = signed_target("s3cret");
+        let request = request_of(&client, &target, SIGNED_BODY.to_owned())
+            .build()
+            .expect("a request");
+        let header = signature_of(&request).expect("a signature header");
+        let t = timestamp_of(&header);
+        assert!(!verdandi_core::push::verify(
+            b"other",
+            &header,
+            SIGNED_BODY.as_bytes(),
+            t
+        ));
+        assert!(!verdandi_core::push::verify(
+            b"s3cret",
+            &header,
+            b"{\"group\":\"g\",\"messages\":[1]}",
+            t
+        ));
+    }
+
+    #[test]
+    fn a_target_without_a_secret_carries_no_signature_header() {
+        let client = reqwest::Client::new();
+        let target = Push {
+            url: "http://h/x".to_owned(),
+            token: None,
+            secret: None,
+        };
+        let request = request_of(&client, &target, SIGNED_BODY.to_owned())
+            .build()
+            .expect("a request");
+        assert_eq!(signature_of(&request), None);
+    }
+
+    #[test]
+    fn a_signed_request_keeps_the_bearer_and_content_type() {
+        let client = reqwest::Client::new();
+        let mut target = signed_target("s3cret");
+        target.token = Some("t".to_owned());
+        let request = request_of(&client, &target, SIGNED_BODY.to_owned())
+            .build()
+            .expect("a request");
+        assert_eq!(
+            request
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .map(|value| value.to_str().expect("a header value")),
+            Some("application/json")
+        );
+        assert_eq!(
+            request
+                .headers()
+                .get(reqwest::header::AUTHORIZATION)
+                .map(|value| value.to_str().expect("a header value")),
+            Some("Bearer t")
+        );
+        let header = signature_of(&request).expect("a signature header");
+        assert!(verdandi_core::push::verify(
+            b"s3cret",
+            &header,
+            SIGNED_BODY.as_bytes(),
+            timestamp_of(&header)
+        ));
     }
 
     #[test]
@@ -632,6 +778,7 @@ mod tests {
         let target = Push {
             url: "http://h/x".to_owned(),
             token: None,
+            secret: None,
         };
         let mut failures = 0;
         for _ in 0..3 {

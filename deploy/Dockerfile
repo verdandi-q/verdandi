@@ -5,6 +5,8 @@ COPY . .
 RUN cargo build --release -p verdandi
 
 FROM debian:bookworm-slim
+ARG VERSION=dev
+LABEL org.opencontainers.image.title="verdandi" org.opencontainers.image.version="$VERSION" org.opencontainers.image.source="https://github.com/verdandi-q/verdandi"
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin verdandi \
     && mkdir /data && chown 10001:10001 /data

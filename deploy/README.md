@@ -6,9 +6,19 @@ All three platforms need a cluster key. Run `verdandi keygen` to make one. Store
 
 Build the image from the repository root:
 
-    docker build -f deploy/Dockerfile -t verdandi:c5 .
+    docker build -f deploy/Dockerfile --build-arg VERSION=0.1.0 -t verdandi:0.1.0 .
 
 Push the image to your registry. The node keeps its data in `/data`. It listens on port 8080 (HTTP) and port 7946 (peers).
+
+## Release
+
+Run the release script from the repository root:
+
+    tools/release.sh
+
+It builds `verdandi` and `verdandictl`, copies them to `target/dist/<version>` and writes `SHA256SUMS` for both files. The version is the workspace version in `Cargo.toml`. The script passes that version as `--build-arg VERSION` to the image build.
+
+Add `--no-image` to skip the Docker image build.
 
 ## Kubernetes
 
