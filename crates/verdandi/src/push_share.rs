@@ -1,14 +1,17 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use verdandi_http::push::Share;
 
 pub const PUBLISHED_MAX: usize = 8;
+pub const FAILED_FOR: Duration = Duration::from_secs(600);
 
 #[derive(Default)]
 pub struct PushShare {
     mine: Mutex<BTreeMap<String, u32>>,
     cluster: Mutex<BTreeMap<String, u32>>,
+    failing: Mutex<BTreeMap<(String, String), (usize, Instant)>>,
 }
 
 impl PushShare {
@@ -40,6 +43,33 @@ impl PushShare {
             .get(url)
             .copied()
     }
+
+    pub fn set_failed(&self, group: &str, url: &str, streak: usize) {
+        let mut failing = self.failing.lock().expect("the failing lock");
+        let key = (group.to_owned(), url.to_owned());
+        if streak == 0 {
+            failing.remove(&key);
+        } else {
+            failing.insert(key, (streak, Instant::now()));
+        }
+    }
+
+    pub fn failing(&self) -> Vec<(String, usize)> {
+        self.failing_since(Instant::now())
+    }
+
+    fn failing_since(&self, now: Instant) -> Vec<(String, usize)> {
+        let mut failing = self.failing.lock().expect("the failing lock");
+        failing.retain(|_, (_, at)| now.saturating_duration_since(*at) < FAILED_FOR);
+        let mut per_url: BTreeMap<String, usize> = BTreeMap::new();
+        for ((_, url), (streak, _)) in failing.iter() {
+            per_url
+                .entry(url.clone())
+                .and_modify(|seen| *seen = (*seen).max(*streak))
+                .or_insert(*streak);
+        }
+        per_url.into_iter().collect()
+    }
 }
 
 pub fn merge<S>(lists: impl IntoIterator<Item = S>) -> BTreeMap<String, u32>
@@ -67,9 +97,17 @@ impl Share for PushShare {
         self.shared(url)
     }
 
-    fn forget(&self, url: &str) {
+    fn failed(&self, group: &str, url: &str, streak: usize) {
+        self.set_failed(group, url, streak);
+    }
+
+    fn forget(&self, group: &str, url: &str) {
         self.mine.lock().expect("the mine lock").remove(url);
         self.cluster.lock().expect("the cluster lock").remove(url);
+        self.failing
+            .lock()
+            .expect("the failing lock")
+            .remove(&(group.to_owned(), url.to_owned()));
     }
 }
 
@@ -138,10 +176,51 @@ mod tests {
         let as_trait = &share as &dyn Share;
         as_trait.publish(&url("u"), 4);
         share.set_cluster(BTreeMap::from([(url("u"), 3)]));
-        as_trait.forget(&url("u"));
+        as_trait.forget("g", &url("u"));
         assert!(share.mine(8).is_empty());
         assert_eq!(share.shared(&url("u")), None);
-        as_trait.forget(&url("u"));
+        as_trait.forget("g", &url("u"));
+    }
+
+    #[test]
+    fn a_failure_streak_is_kept_until_it_clears_or_the_url_is_forgotten() {
+        let share = PushShare::default();
+        let as_trait = &share as &dyn Share;
+        as_trait.failed("g", &url("u"), 3);
+        as_trait.failed("g", &url("v"), 1);
+        assert_eq!(
+            share.failing(),
+            vec![(url("u"), 3), (url("v"), 1)],
+            "the streaks are kept per URL"
+        );
+        as_trait.failed("g", &url("u"), 0);
+        assert_eq!(share.failing(), vec![(url("v"), 1)]);
+        as_trait.forget("g", &url("v"));
+        assert!(share.failing().is_empty());
+    }
+
+    #[test]
+    fn two_groups_on_one_url_keep_separate_streaks_and_clear_independently() {
+        let share = PushShare::default();
+        let as_trait = &share as &dyn Share;
+        as_trait.failed("a", &url("u"), 3);
+        as_trait.failed("b", &url("u"), 1);
+        assert_eq!(share.failing(), vec![(url("u"), 3)]);
+        as_trait.failed("a", &url("u"), 0);
+        assert_eq!(
+            share.failing(),
+            vec![(url("u"), 1)],
+            "group b's streak survives group a's success"
+        );
+    }
+
+    #[test]
+    fn a_streak_expires_when_no_new_attempt_reports_it() {
+        let share = PushShare::default();
+        let as_trait = &share as &dyn Share;
+        as_trait.failed("g", &url("u"), 3);
+        let later = Instant::now() + FAILED_FOR + Duration::from_secs(1);
+        assert!(share.failing_since(later).is_empty());
     }
 
     #[test]

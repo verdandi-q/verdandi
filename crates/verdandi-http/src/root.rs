@@ -14,6 +14,9 @@ use verdandi_core::cluster::steer::scale_hint;
 
 const GUIDE: &str = include_str!("guide.txt");
 const DAY_S: u64 = 24 * 3600;
+const ABANDONED_MS: u64 = DAY_S * 1000;
+const REPAIR_DEBT_BYTES: u64 = 1 << 20;
+const PUSH_FAILURES: usize = 3;
 
 #[derive(Serialize, ToSchema)]
 pub(crate) struct Status {
@@ -94,7 +97,14 @@ pub async fn root(
     cluster: Option<Extension<Arc<Cluster>>>,
 ) -> Result<Response, Fail> {
     if wants_guide(&headers) {
-        let text = GUIDE.replace("{host}", host(&headers, &uri).unwrap_or_default());
+        let mode = if cluster.is_none() {
+            "This node is in open mode: it has no login. Use it only on a trusted network.\nIn open mode, a web page in your browser can read the streams of this node."
+        } else {
+            "This node has a cluster key: a client call needs a bearer token. See AUTH below."
+        };
+        let text = GUIDE
+            .replace("{host}", host(&headers, &uri).unwrap_or_default())
+            .replace("{mode}", mode);
         return Ok((
             [
                 (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
@@ -104,8 +114,18 @@ pub async fn root(
         )
             .into_response());
     }
-    let status = ready(&node)?.status().await?;
-    let mut warnings = vec![OPEN_MODE.to_owned()];
+    let handle = ready(&node)?;
+    let status = handle.status().await?;
+    let now = handle.now_ms();
+    let cluster = cluster.as_deref().map(|c| &**c);
+    let groups = match cluster.and_then(|c| c.groups.as_ref()) {
+        Some(groups) => groups(),
+        None => handle.all_group_stats().await?,
+    };
+    let mut warnings = Vec::new();
+    if cluster.is_none() {
+        warnings.push(OPEN_MODE.to_owned());
+    }
     warnings.extend(status.damage.iter().map(|d| {
         let held = status.damaged.get(&d.segment).filter(|s| !s.is_empty());
         let named = held.map_or_else(String::new, |s| {
@@ -162,8 +182,61 @@ pub async fn root(
             d.free
         ));
     }
-    let (live, floor) = scale(cluster.as_deref().map(|c| &**c));
-    let (heavy, full) = pressure(cluster.as_deref().map(|c| &**c));
+    for (name, stats) in &groups {
+        if !stats.provisional
+            && stats.pending > 0
+            && stats
+                .oldest_pending_ms
+                .is_some_and(|at| now.saturating_sub(at) >= ABANDONED_MS)
+        {
+            warnings.push(format!(
+                "abandoned group: {name} has {} pending messages; the oldest is at least a day old; {NEXT_STEP}",
+                stats.pending
+            ));
+        }
+    }
+    let debt = cluster
+        .and_then(|c| c.debt.as_ref())
+        .map_or(0, |debt| debt());
+    if debt >= REPAIR_DEBT_BYTES {
+        warnings.push(format!(
+            "repair debt: {debt} bytes are under-replicated; the cluster repairs them at its own rate"
+        ));
+    }
+    for (url, streak) in cluster
+        .and_then(|c| c.failing.as_ref())
+        .map(|failing| failing())
+        .unwrap_or_default()
+    {
+        if streak >= PUSH_FAILURES {
+            warnings.push(format!(
+                "push target failing: {url} failed {streak} deliveries in a row"
+            ));
+        }
+    }
+    let (unknown, live) = cluster
+        .and_then(|c| c.zones.as_ref())
+        .map_or((0, 1), |zones| zones());
+    if live > 1 && unknown > 0 {
+        warnings.push(format!(
+            "zone unknown: {unknown} of {live} nodes report no zone, so the zone spread cannot be checked"
+        ));
+    }
+    let backed_up = cluster.is_some_and(|c| c.backup);
+    if cluster.is_some()
+        && live <= 1
+        && !backed_up
+        && status
+            .disk
+            .is_some_and(|disk| disk.memory_backed || disk.ephemeral)
+    {
+        warnings.push(
+            "single node, memory-backed or ephemeral disk and no backup: a restart loses all data; use a persistent disk or set VERDANDI_BACKUP_URL"
+                .to_owned(),
+        );
+    }
+    let (live, floor) = scale(cluster);
+    let (heavy, full) = pressure(cluster);
     let until_full = [time_until_full_s, full].into_iter().flatten().min();
     let json = Json(Status {
         node: Disk {
@@ -172,7 +245,7 @@ pub async fn root(
             write_bytes_per_s: status.write_bytes_per_s,
             time_until_full_s,
         },
-        copies: copies(cluster.as_deref().map(|c| &**c)),
+        copies: copies(cluster),
         streams: status.streams,
         groups: status
             .groups

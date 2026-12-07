@@ -15,7 +15,7 @@ use tracing::subscriber::DefaultGuard;
 use tracing_subscriber::fmt::MakeWriter;
 use verdandi_http::{Cluster, Peers};
 use verdandi_store::engine::{Engine, Error, Handle, OsRandom, Random, TestClock};
-use verdandi_store::fs::{Fs, RealFs};
+use verdandi_store::fs::{Fs, FsStat, RealFs};
 
 pub const START_MS: u64 = 1_790_000_000_000;
 
@@ -68,6 +68,53 @@ pub async fn start_as<F: Fs + Clone>(
 
 pub async fn start_cluster(dir: &Path, clock: &TestClock, cluster: Option<Arc<Cluster>>) -> Node {
     start_full(dir, clock, cluster).await
+}
+
+pub async fn start_on_cluster<F: Fs + Clone>(
+    fs: F,
+    dir: &Path,
+    clock: &TestClock,
+    cluster: Option<Arc<Cluster>>,
+) -> Node {
+    let (listener, url) = listen().await;
+    start_open(fs, listener, url, dir, clock, Box::new(OsRandom), cluster).await
+}
+
+#[derive(Clone)]
+pub struct Ephemeral<F>(pub F);
+
+impl<F: Fs> Fs for Ephemeral<F> {
+    type File = F::File;
+
+    fn create(&self, path: &Path) -> io::Result<Self::File> {
+        self.0.create(path)
+    }
+
+    fn open(&self, path: &Path) -> io::Result<Self::File> {
+        self.0.open(path)
+    }
+
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        self.0.sync_dir(dir)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.0.rename(from, to)
+    }
+
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        self.0.remove(path)
+    }
+
+    fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
+        self.0.list(dir)
+    }
+
+    fn statfs(&self, path: &Path) -> io::Result<FsStat> {
+        let mut stat = self.0.statfs(path)?;
+        stat.ephemeral = true;
+        Ok(stat)
+    }
 }
 
 async fn start_full(dir: &Path, clock: &TestClock, cluster: Option<Arc<Cluster>>) -> Node {

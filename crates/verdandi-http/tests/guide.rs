@@ -8,16 +8,20 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use kit::{Node, START_MS, boot, call, ids, listen, refused, scratch, start, strings, taken};
+use kit::{
+    Node, START_MS, boot, call, ids, listen, refused, scratch, start, start_cluster, strings, taken,
+};
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use verdandi_core::Timing;
+use verdandi_core::group::GroupStats;
 use verdandi_core::ids::MessageId;
-use verdandi_http::{NEXT_STEP, OPEN_MODE};
+use verdandi_http::{Cluster, NEXT_STEP, OPEN_MODE};
 use verdandi_store::block::{BLOCK_HEADER_LEN, MAX_BLOCK, SEGMENT_BYTES};
 use verdandi_store::engine::TestClock;
+use verdandi_store::fs::RealFs;
 use verdandi_store::log::Log;
 use verdandi_store::records::{self, Message};
 use verdandi_store::recovery::recover;
@@ -211,6 +215,292 @@ async fn root_json_gives_node_copies_streams_groups_warnings_and_links() {
     ] {
         assert!(body["links"][link].is_string(), "{link}: {body}");
     }
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn root_hides_open_mode_on_a_keyed_node() {
+    let dir = scratch();
+    let clock = TestClock::new(START_MS);
+    let node = start_cluster(dir.path(), &clock, Some(Arc::new(keyed()))).await;
+    let warnings = strings(&call(node.get("/")).await.body["warnings"]);
+    assert!(
+        !warnings.iter().any(|warning| warning == OPEN_MODE),
+        "{warnings:?}"
+    );
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn root_guide_hides_open_mode_on_a_keyed_node() {
+    let (_dir, node) = keyed_node(keyed()).await;
+    let text = guide(&node).await;
+    assert!(!text.contains("This node is in open mode"), "{text}");
+    assert!(text.contains("This node has a cluster key"), "{text}");
+    node.stop().await;
+}
+
+fn keyed() -> Cluster {
+    Cluster::new(
+        b"0123456789abcdef0123456789abcdef".to_vec(),
+        Box::new(|_| Vec::new()),
+        Box::new(String::new),
+    )
+}
+
+async fn keyed_node(cluster: Cluster) -> (tempfile::TempDir, Node) {
+    let dir = scratch();
+    let clock = TestClock::new(START_MS);
+    let node = start_cluster(dir.path(), &clock, Some(Arc::new(cluster))).await;
+    (dir, node)
+}
+
+async fn warnings_of(node: &Node) -> Vec<String> {
+    strings(&call(node.get("/")).await.body["warnings"])
+}
+
+#[tokio::test]
+async fn root_warns_on_an_abandoned_group() {
+    let (_dir, node) = boot().await;
+    let published = ids(&call(node.post("/s/s", "[1,2]")).await);
+    let first = call(node.get("/s/s?group=g&limit=2")).await;
+    let receipt = first.body["receipt"]
+        .as_str()
+        .expect("a receipt")
+        .to_owned();
+    let acked = call(node.post(
+        &format!("/r/{receipt}"),
+        json!({"ack": [published[0]]}).to_string(),
+    ))
+    .await;
+    assert_eq!(acked.status, StatusCode::OK, "{}", acked.body);
+    node.clock.advance(1_000);
+    call(node.post("/s/s", "3")).await;
+    node.clock.advance(24 * 3600 * 1000 + 1);
+    let warnings = warnings_of(&node).await;
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.starts_with("abandoned group: g has ")),
+        "{warnings:?}"
+    );
+    let remaining = call(node.get("/s/s?group=g&limit=10")).await;
+    let receipt = remaining.body["receipt"]
+        .as_str()
+        .expect("a receipt")
+        .to_owned();
+    let settled = call(node.delete(&format!("/r/{receipt}"))).await;
+    assert_eq!(settled.status, StatusCode::OK, "{}", settled.body);
+    call(node.post("/s/s", "4")).await;
+    let warnings = warnings_of(&node).await;
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.starts_with("abandoned group:")),
+        "{warnings:?}"
+    );
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn root_does_not_warn_on_a_provisional_group_with_an_old_backlog() {
+    let (_dir, node) = boot().await;
+    call(node.post("/s/s", "[1,2]")).await;
+    node.clock.advance(24 * 3600 * 1000 + 1);
+    let taken = call(node.get("/s/s?group=g&limit=1")).await;
+    assert_eq!(taken.status, StatusCode::OK, "{}", taken.body);
+    let warnings = warnings_of(&node).await;
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.starts_with("abandoned group:")),
+        "{warnings:?}"
+    );
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn root_ignores_a_long_lease_when_judging_an_abandoned_group() {
+    let (_dir, node) = boot().await;
+    let published = ids(&call(node.post("/s/s", "[1]")).await);
+    let first = call(node.get("/s/s?group=g&limit=1")).await;
+    let receipt = first.body["receipt"]
+        .as_str()
+        .expect("a receipt")
+        .to_owned();
+    let acked = call(node.post(
+        &format!("/r/{receipt}"),
+        json!({"ack": [published[0]]}).to_string(),
+    ))
+    .await;
+    assert_eq!(acked.status, StatusCode::OK, "{}", acked.body);
+    call(node.post("/s/s", "2")).await;
+    node.clock.advance(13 * 3600 * 1000);
+    let leased = call(node.get("/s/s?group=g&limit=1&lease=43200")).await;
+    assert_eq!(leased.status, StatusCode::OK, "{}", leased.body);
+    call(node.post("/s/s", "3")).await;
+    node.clock.advance(11 * 3600 * 1000 + 1);
+    let warnings = warnings_of(&node).await;
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.starts_with("abandoned group:")),
+        "{warnings:?}"
+    );
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn root_reads_the_group_summary_from_the_runner_cache() {
+    let stats = GroupStats {
+        pending: 7,
+        in_flight: 0,
+        dead: 0,
+        oldest_ms: Some(0),
+        oldest_pending_ms: Some(0),
+        provisional: false,
+        settled_60s: 0,
+    };
+    let listed = stats.clone();
+    let cluster = keyed().with_groups(Box::new(move || {
+        vec![("cached".to_owned(), listed.clone())]
+    }));
+    let (_dir, node) = keyed_node(cluster).await;
+    let warnings = warnings_of(&node).await;
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.starts_with("abandoned group: cached has 7 pending messages")),
+        "{warnings:?}"
+    );
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn root_warns_on_repair_debt_above_one_mib() {
+    let (_dir, node) = keyed_node(keyed().with_debt(Box::new(|| 1 << 20))).await;
+    let warnings = warnings_of(&node).await;
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.starts_with("repair debt: 1048576 bytes")),
+        "{warnings:?}"
+    );
+    node.stop().await;
+
+    let (_dir, node) = keyed_node(keyed().with_debt(Box::new(|| (1 << 20) - 1))).await;
+    let warnings = warnings_of(&node).await;
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.starts_with("repair debt:")),
+        "{warnings:?}"
+    );
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn root_warns_on_a_failing_push_target() {
+    let url = "http://example.com/hook";
+    let cluster = keyed().with_failing(Box::new(move || vec![(url.to_owned(), 3)]));
+    let (_dir, node) = keyed_node(cluster).await;
+    let warnings = warnings_of(&node).await;
+    assert!(
+        warnings.iter().any(|warning| warning
+            == "push target failing: http://example.com/hook failed 3 deliveries in a row"),
+        "{warnings:?}"
+    );
+    node.stop().await;
+
+    let cluster = keyed().with_failing(Box::new(move || vec![(url.to_owned(), 2)]));
+    let (_dir, node) = keyed_node(cluster).await;
+    let warnings = warnings_of(&node).await;
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.starts_with("push target failing:")),
+        "{warnings:?}"
+    );
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn root_warns_when_a_zone_is_unknown() {
+    let (_dir, node) = keyed_node(keyed().with_zones(Box::new(|| (1, 3)))).await;
+    let warnings = warnings_of(&node).await;
+    assert!(
+        warnings.iter().any(|warning| warning
+            == "zone unknown: 1 of 3 nodes report no zone, so the zone spread cannot be checked"),
+        "{warnings:?}"
+    );
+    node.stop().await;
+
+    let (_dir, node) = keyed_node(keyed().with_zones(Box::new(|| (0, 1)))).await;
+    let warnings = warnings_of(&node).await;
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.starts_with("zone unknown:")),
+        "{warnings:?}"
+    );
+    node.stop().await;
+
+    let (_dir, node) = keyed_node(keyed().with_zones(Box::new(|| (0, 3)))).await;
+    let warnings = warnings_of(&node).await;
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.starts_with("zone unknown:")),
+        "{warnings:?}"
+    );
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn root_warns_on_an_ephemeral_single_node_without_a_backup() {
+    let dir = scratch();
+    let clock = TestClock::new(START_MS);
+    let node = kit::start_on_cluster(
+        kit::Ephemeral(RealFs),
+        dir.path(),
+        &clock,
+        Some(Arc::new(keyed())),
+    )
+    .await;
+    let warnings = warnings_of(&node).await;
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.starts_with("single node, memory-backed or ephemeral disk")),
+        "{warnings:?}"
+    );
+    node.stop().await;
+
+    let dir = scratch();
+    let node = kit::start_on_cluster(
+        kit::Ephemeral(RealFs),
+        dir.path(),
+        &clock,
+        Some(Arc::new(keyed().with_backup(true))),
+    )
+    .await;
+    let warnings = warnings_of(&node).await;
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.starts_with("single node, memory-backed or ephemeral disk")),
+        "{warnings:?}"
+    );
+    node.stop().await;
+
+    let (_dir, node) = keyed_node(keyed()).await;
+    let warnings = warnings_of(&node).await;
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.starts_with("single node, memory-backed or ephemeral disk")),
+        "{warnings:?}"
+    );
     node.stop().await;
 }
 

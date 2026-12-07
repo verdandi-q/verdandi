@@ -4,8 +4,7 @@ Verdandi stores messages and gives them to consumers. This node runs alone.
 Every call is plain HTTP. The examples use curl.
 Four calls do the whole job: PUBLISH, TAKE, EXTEND and ACK.
 In a call, replace RECEIPT with the receipt of your take reply.
-This node is in open mode: it has no login. Use it only on a trusted network.
-In open mode, a web page in your browser can read the streams of this node.
+{mode}
 A request must use an IP address or localhost as the Host.
 
 PUBLISH

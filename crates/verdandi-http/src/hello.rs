@@ -12,6 +12,7 @@ use serde_json::json;
 use verdandi_core::auth::{
     TokenRecord, admin_token, digests_equal, hash_secret, hkdf_sha256, parse,
 };
+use verdandi_core::group::GroupStats;
 use verdandi_net::{Hello, open};
 
 use crate::auth::{AuthFn, ProposeFn, RandomFn};
@@ -31,6 +32,10 @@ type PressureFn = Box<dyn Fn() -> (Option<u64>, Option<u64>) + Send + Sync>;
 
 type CopiesFn = Box<dyn Fn() -> (u8, u8, u8) + Send + Sync>;
 type PeersFn = Box<dyn Fn() -> crate::route::Peers + Send + Sync>;
+type DebtFn = Box<dyn Fn() -> u64 + Send + Sync>;
+type ZonesFn = Box<dyn Fn() -> (usize, usize) + Send + Sync>;
+type FailingFn = Box<dyn Fn() -> Vec<(String, usize)> + Send + Sync>;
+type GroupsFn = Box<dyn Fn() -> Vec<(String, GroupStats)> + Send + Sync>;
 
 pub type AuditFn = Box<dyn Fn(String) + Send + Sync>;
 
@@ -46,6 +51,11 @@ pub struct Cluster {
     pub(crate) scale: Option<Box<dyn Fn() -> (usize, u8) + Send + Sync>>,
     pub(crate) copies: Option<CopiesFn>,
     pub(crate) pressure: Option<PressureFn>,
+    pub(crate) debt: Option<DebtFn>,
+    pub(crate) zones: Option<ZonesFn>,
+    pub(crate) failing: Option<FailingFn>,
+    pub(crate) groups: Option<GroupsFn>,
+    pub(crate) backup: bool,
     pub(crate) auth: Option<AuthFn>,
     pub(crate) propose: Option<ProposeFn>,
     pub(crate) random: Option<RandomFn>,
@@ -77,6 +87,11 @@ impl Cluster {
             scale: None,
             copies: None,
             pressure: None,
+            debt: None,
+            zones: None,
+            failing: None,
+            groups: None,
+            backup: false,
             auth: None,
             propose: None,
             random: None,
@@ -108,6 +123,31 @@ impl Cluster {
 
     pub fn with_pressure(mut self, pressure: PressureFn) -> Cluster {
         self.pressure = Some(pressure);
+        self
+    }
+
+    pub fn with_debt(mut self, debt: DebtFn) -> Cluster {
+        self.debt = Some(debt);
+        self
+    }
+
+    pub fn with_zones(mut self, zones: ZonesFn) -> Cluster {
+        self.zones = Some(zones);
+        self
+    }
+
+    pub fn with_failing(mut self, failing: FailingFn) -> Cluster {
+        self.failing = Some(failing);
+        self
+    }
+
+    pub fn with_groups(mut self, groups: GroupsFn) -> Cluster {
+        self.groups = Some(groups);
+        self
+    }
+
+    pub fn with_backup(mut self, backup: bool) -> Cluster {
+        self.backup = backup;
         self
     }
 

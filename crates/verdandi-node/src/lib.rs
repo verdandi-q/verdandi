@@ -545,7 +545,7 @@ pub fn node_sample(node: &mut Node, sense: &Sense) -> Sampled {
         .filter(|(_, copies)| *copies < usize::from(count))
         .map(|(id, _)| sense.sizes.get(&id).copied().unwrap_or(0))
         .sum();
-    let mut body = node.view.own().body.clone();
+    let mut body = node.view.latest().clone();
     node_status(node, now, &mut body);
     let data: u64 = node
         .held(now)
@@ -3164,6 +3164,24 @@ mod tests {
             Arc::new(saved),
             Store::default(),
         )
+    }
+
+    #[test]
+    fn a_sample_keeps_the_zone_that_arrived_between_samples() {
+        let mut n = node();
+        let mut facts = n.view.latest().clone();
+        facts.zone = "eu-west-1a".to_owned();
+        n.view.set_body(facts, 0, 0);
+        let sense = Sense {
+            now: 5_001,
+            run: 5_001,
+            cap: None,
+            used: 0,
+            headroom: 1.0,
+            sizes: Marks::new(),
+        };
+        node_sample(&mut n, &sense);
+        assert_eq!(n.view.own().body.zone, "eu-west-1a");
     }
 
     fn replay(node: &mut Node) -> String {

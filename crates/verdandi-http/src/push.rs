@@ -17,7 +17,8 @@ use crate::take::gather;
 pub trait Share: Send + Sync {
     fn publish(&self, url: &str, limit: u32);
     fn cluster(&self, url: &str) -> Option<u32>;
-    fn forget(&self, _url: &str) {}
+    fn failed(&self, _group: &str, _url: &str, _streak: usize) {}
+    fn forget(&self, _group: &str, _url: &str) {}
 }
 
 impl Share for () {
@@ -46,27 +47,31 @@ pub async fn run(handle: Handle, own: IpAddr, share: Arc<dyn Share>) {
     loop {
         match handle.push_targets().await {
             Ok(targets) => {
-                let wanted: BTreeMap<&str, &Push> = targets
-                    .iter()
-                    .map(|(group, target)| (group.as_str(), target))
-                    .collect();
-                workers.retain(|group, (target, task)| {
-                    let keep = wanted
-                        .get(group.as_str())
-                        .is_some_and(|kept| **kept == *target);
+                let mut stale = Vec::new();
+                for (group, (target, _)) in &workers {
+                    let keep = targets
+                        .iter()
+                        .any(|(wanted, kept)| wanted == group && kept == target);
                     if !keep {
-                        task.abort();
-                        share.forget(&target.url);
+                        stale.push(group.clone());
                     }
-                    keep
-                });
-                for (group, target) in targets {
-                    if let Some((kept, task)) = workers.get(&group) {
-                        if *kept == target {
-                            continue;
-                        }
+                }
+                for group in stale {
+                    if let Some((target, task)) = workers.remove(&group) {
                         task.abort();
-                        share.forget(&kept.url);
+                        let _ = task.await;
+                        share.forget(&group, &target.url);
+                    }
+                }
+                for (group, target) in targets {
+                    let same = workers.get(&group).is_some_and(|(kept, _)| *kept == target);
+                    if same {
+                        continue;
+                    }
+                    if let Some((kept, task)) = workers.remove(&group) {
+                        task.abort();
+                        let _ = task.await;
+                        share.forget(&group, &kept.url);
                     }
                     let task = tokio::spawn(worker(
                         handle.clone(),
@@ -107,6 +112,7 @@ async fn worker(handle: Handle, group: String, target: Push, own: IpAddr, share:
     };
     let mut concurrency = 1usize;
     let mut streak = 0usize;
+    let mut failures = 0usize;
     let mut in_flight: JoinSet<bool> = JoinSet::new();
     let mut warned: Option<Instant> = None;
     let mut published: Option<u32> = None;
@@ -117,6 +123,7 @@ async fn worker(handle: Handle, group: String, target: Push, own: IpAddr, share:
             .map_or(usize::MAX, |value| value as usize);
         while in_flight.len() < concurrency.min(cap) {
             if let Some(reason) = blocked(&target, own).await {
+                count_blocked(&mut failures, &*share, &group, &target);
                 if warned.is_none_or(|at| at.elapsed() >= WARN_EVERY) {
                     tracing::warn!(url = %target.url, %own, reason, "push delivery is blocked");
                     warned = Some(Instant::now());
@@ -181,18 +188,23 @@ async fn worker(handle: Handle, group: String, target: Push, own: IpAddr, share:
             Some(Ok(delivered)) => {
                 seen_any |= delivered;
                 (concurrency, streak) = aimd(concurrency, streak, delivered);
+                failures = if delivered { 0 } else { failures + 1 };
                 done = true;
             }
             Some(Err(error)) => {
                 tracing::warn!(%group, %error, "push delivery task failed");
                 (concurrency, streak) = aimd(concurrency, streak, false);
+                failures += 1;
                 done = true;
             }
             None => tokio::time::sleep(IDLE).await,
         }
-        if done && let Some(want) = publish_decision(seen_any, concurrency, published) {
-            share.publish(&target.url, want);
-            published = Some(want);
+        if done {
+            share.failed(&group, &target.url, failures);
+            if let Some(want) = publish_decision(seen_any, concurrency, published) {
+                share.publish(&target.url, want);
+                published = Some(want);
+            }
         }
     }
 }
@@ -213,6 +225,11 @@ fn aimd(concurrency: usize, streak: usize, delivered: bool) -> (usize, usize) {
         return ((concurrency + 1).min(CONCURRENCY_MAX), 0);
     }
     (concurrency, streak + 1)
+}
+
+fn count_blocked(failures: &mut usize, share: &dyn Share, group: &str, target: &Push) {
+    *failures += 1;
+    share.failed(group, &target.url, *failures);
 }
 
 async fn blocked(target: &Push, own: IpAddr) -> Option<&'static str> {
@@ -591,6 +608,44 @@ mod tests {
             assert_eq!(header(reqwest::header::USER_AGENT), Some("verdandi-push"));
             assert_eq!(header(reqwest::header::AUTHORIZATION), bearer);
         }
+    }
+
+    #[test]
+    fn a_blocked_cycle_counts_as_a_failed_delivery_and_keeps_group_and_url() {
+        #[derive(Default)]
+        struct Recorded {
+            failed: std::sync::Mutex<Vec<(String, String, usize)>>,
+        }
+        impl Share for Recorded {
+            fn publish(&self, _url: &str, _limit: u32) {}
+            fn cluster(&self, _url: &str) -> Option<u32> {
+                None
+            }
+            fn failed(&self, group: &str, url: &str, streak: usize) {
+                self.failed
+                    .lock()
+                    .unwrap()
+                    .push((group.to_owned(), url.to_owned(), streak));
+            }
+        }
+        let share = Recorded::default();
+        let target = Push {
+            url: "http://h/x".to_owned(),
+            token: None,
+        };
+        let mut failures = 0;
+        for _ in 0..3 {
+            count_blocked(&mut failures, &share, "g", &target);
+        }
+        assert_eq!(failures, 3);
+        assert_eq!(
+            *share.failed.lock().unwrap(),
+            vec![
+                ("g".to_owned(), "http://h/x".to_owned(), 1),
+                ("g".to_owned(), "http://h/x".to_owned(), 2),
+                ("g".to_owned(), "http://h/x".to_owned(), 3),
+            ]
+        );
     }
 
     #[test]

@@ -679,6 +679,7 @@ impl Fs for FaultFs {
         s.live()?;
         Ok(FsStat {
             memory_backed: false,
+            ephemeral: false,
             total: s.capacity,
             free: s.capacity.saturating_sub(s.used()),
         })

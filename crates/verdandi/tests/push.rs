@@ -433,6 +433,38 @@ async fn push_delivers_matches_acks_a_nack_and_dead_letters_to_a_real_target() {
         );
         sleep(Duration::from_millis(250)).await;
     };
+    let warn_deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let mut warned = false;
+        for ip in c.running() {
+            let reply = c.http.get(format!("http://{ip}:8080/")).send().await;
+            if let Ok(reply) = reply
+                && reply.status() == StatusCode::OK
+            {
+                let body: Value =
+                    serde_json::from_slice(&reply.bytes().await.expect("a root body"))
+                        .expect("a JSON body");
+                warned = body["warnings"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .any(|warning| warning.starts_with("push target failing: "));
+                if warned {
+                    break;
+                }
+            }
+        }
+        if warned {
+            break;
+        }
+        assert!(
+            Instant::now() < warn_deadline,
+            "GET / did not warn about the failing push target\n{}",
+            c.logs()
+        );
+        sleep(Duration::from_millis(500)).await;
+    }
     loop {
         let mut buried = false;
         for ip in c.running() {

@@ -10,10 +10,12 @@ use rustix::fs::FallocateFlags;
 
 const TMPFS_MAGIC: u64 = 0x0102_1994;
 const RAMFS_MAGIC: u64 = 0x8584_58f6;
+const OVERLAYFS_MAGIC: u64 = 0x794c_7630;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FsStat {
     pub memory_backed: bool,
+    pub ephemeral: bool,
     pub total: u64,
     pub free: u64,
 }
@@ -158,6 +160,7 @@ impl Fs for RealFs {
         let block = st.f_frsize as u64;
         Ok(FsStat {
             memory_backed: kind == TMPFS_MAGIC || kind == RAMFS_MAGIC,
+            ephemeral: kind == OVERLAYFS_MAGIC,
             total: st.f_blocks * block,
             free: st.f_bavail * block,
         })

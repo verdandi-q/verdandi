@@ -188,20 +188,23 @@ async fn run(cluster: Option<Cluster>, backup: Option<Backup>) -> anyhow::Result
         .await
         .context("start the cluster node")?;
         let audit = handle.clone();
-        http_cluster = Some(Arc::new(started.cluster(c.key.as_bytes()).with_audit(
-            Box::new(move |line: String| {
-                let handle = audit.clone();
-                tokio::spawn(async move {
-                    let message = NewMessage {
-                        stream: names::AUDIT.to_owned(),
-                        headers: vec![],
-                        value: line.into_bytes(),
-                        timing: Timing::default(),
-                    };
-                    handle.publish(vec![message], None).await.ok();
-                });
-            }),
-        )));
+        http_cluster = Some(Arc::new(
+            started
+                .cluster(c.key.as_bytes())
+                .with_backup(backup.is_some())
+                .with_audit(Box::new(move |line: String| {
+                    let handle = audit.clone();
+                    tokio::spawn(async move {
+                        let message = NewMessage {
+                            stream: names::AUDIT.to_owned(),
+                            headers: vec![],
+                            value: line.into_bytes(),
+                            timing: Timing::default(),
+                        };
+                        handle.publish(vec![message], None).await.ok();
+                    });
+                })),
+        ));
         runner = Some(Arc::new(started));
         early = Some((engine, handle));
     }

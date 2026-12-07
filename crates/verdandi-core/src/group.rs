@@ -918,6 +918,7 @@ pub struct GroupStats {
     pub in_flight: u64,
     pub dead: u64,
     pub oldest_ms: Option<u64>,
+    pub oldest_pending_ms: Option<u64>,
     pub provisional: bool,
     pub settled_60s: u64,
 }
@@ -938,6 +939,7 @@ impl Core {
             in_flight: 0,
             dead: 0,
             oldest_ms: None,
+            oldest_pending_ms: None,
             provisional: g.acked_gen.is_none(),
             settled_60s: 0,
         };
@@ -989,6 +991,8 @@ impl Core {
                         stats.in_flight += 1;
                     } else {
                         stats.pending += 1;
+                        stats.oldest_pending_ms =
+                            Some(stats.oldest_pending_ms.map_or(id.ms(), |o| o.min(id.ms())));
                     }
                 }
             }

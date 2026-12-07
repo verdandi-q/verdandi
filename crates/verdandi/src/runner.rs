@@ -30,6 +30,7 @@ use verdandi_core::cluster::repair::DIGEST_MS;
 use verdandi_core::cluster::view::{
     Body, GOSSIP_MS, LIFECYCLE, REBALANCE, SAMPLE_MS, SIGTERM, SPOT, View,
 };
+use verdandi_core::group::GroupStats;
 use verdandi_core::ids::SegmentId;
 use verdandi_http::{AuthChange, AuthView, Cluster, Health, NodeInfo, Op, Peers, Reply};
 use verdandi_net::{
@@ -115,6 +116,9 @@ struct Seen {
     split: bool,
     heavy: Option<u64>,
     until_full_s: Option<u64>,
+    debt: u64,
+    zones_unknown: usize,
+    groups: Vec<(String, GroupStats)>,
 }
 
 impl Seen {
@@ -617,7 +621,7 @@ impl Driver {
             members,
             applied,
             committed,
-            live: 1,
+            live: node.view.live().count().max(1),
             floor: 1,
             count: 1,
             target: 1,
@@ -890,6 +894,23 @@ impl Runner {
             let s = pressed.lock().unwrap();
             (s.heavy, s.until_full_s)
         };
+        let owed = self.seen.clone();
+        let debt = move || owed.lock().unwrap().debt;
+        let zoned = self.seen.clone();
+        let zones = move || {
+            let s = zoned.lock().unwrap();
+            (s.zones_unknown, s.live)
+        };
+        let listed = self.seen.clone();
+        let groups = move || listed.lock().unwrap().groups.clone();
+        let pushed = self.push.clone();
+        let failing = move || {
+            pushed
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map_or_else(Vec::new, |share| share.failing())
+        };
         let ops = self.ops.clone();
         let ask = move |op| {
             let (tx, rx) = oneshot::channel();
@@ -935,6 +956,10 @@ impl Runner {
             .with_scale(Box::new(scale))
             .with_copies(Box::new(copies))
             .with_pressure(Box::new(pressure))
+            .with_debt(Box::new(debt))
+            .with_zones(Box::new(zones))
+            .with_failing(Box::new(failing))
+            .with_groups(Box::new(groups))
             .with_auth(Box::new(read_auth))
             .with_propose(Box::new(offer))
             .with_random(Box::new(random))
@@ -2300,8 +2325,15 @@ impl Driver {
                 SOAK_MS.saturating_sub(least.unwrap_or(0))
             })
             .filter(|_| !live.is_empty());
+        let groups = match self.data.as_ref() {
+            Some(data) => data.handle.all_group_stats().await.ok(),
+            None => None,
+        };
         {
             let mut seen = self.seen.lock().unwrap();
+            if let Some(groups) = groups {
+                seen.groups = groups;
+            }
             seen.committed = sampled.committed;
             seen.soak_left_ms = soak_left_ms;
             seen.live = live.len();
@@ -2309,6 +2341,13 @@ impl Driver {
             seen.count = self.node.ctl.count;
             seen.target = controller::target(seen.count, live.len().max(1), self.node.headroom);
             seen.heavy = self.node.heavy_node();
+            seen.debt = self.node.view.live().map(|(_, e)| e.body.debt).sum();
+            seen.zones_unknown = self
+                .node
+                .view
+                .live()
+                .filter(|(_, e)| e.body.zone.is_empty())
+                .count();
             seen.until_full_s = self
                 .node
                 .view
