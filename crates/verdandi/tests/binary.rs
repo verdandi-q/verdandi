@@ -79,7 +79,12 @@ fn scratch() -> TempDir {
 }
 
 fn spawn(dir: &Path, env: &[(&str, &str)]) -> Running {
+    spawn_args(dir, env, &[])
+}
+
+fn spawn_args(dir: &Path, env: &[(&str, &str)], args: &[&str]) -> Running {
     let child = Command::new(env!("CARGO_BIN_EXE_verdandi"))
+        .args(args)
         .current_dir(dir)
         .envs(env.iter().copied())
         .stdin(Stdio::null())
@@ -196,6 +201,27 @@ fn a_bad_backup_url_stops_the_start_and_names_the_variable() {
         );
     }
     assert!(!dir.path().join("data").exists());
+}
+
+#[test]
+fn a_next_key_without_a_current_key_stops_the_start() {
+    let _port = port();
+    let dir = scratch();
+    let mut running = spawn(
+        dir.path(),
+        &[(
+            "VERDANDI_NEXT_CLUSTER_KEY",
+            "fedcba9876543210fedcba9876543210",
+        )],
+    );
+    let status = running.exit();
+    assert!(!status.success(), "{status}");
+    let stderr = running.stderr();
+    assert!(
+        stderr.contains("VERDANDI_NEXT_CLUSTER_KEY is set without VERDANDI_CLUSTER_KEY"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(OPEN_MODE), "{stderr}");
 }
 
 #[test]
@@ -712,4 +738,51 @@ fn keygen_prints_a_key_that_passes_key_ok_and_the_matching_admin_token() {
     assert!(verdandi_core::auth::parse(token).is_some(), "{token}");
     assert_eq!(verdandi_core::auth::admin_token(key.as_bytes()), token);
     assert!(lines.next().is_none());
+}
+
+#[test]
+fn a_keyed_node_refuses_the_chaos_flag_and_names_the_admin_route() {
+    let _port = port();
+    let dir = scratch();
+    let mut running = spawn_args(
+        dir.path(),
+        &[("VERDANDI_CLUSTER_KEY", KEY)],
+        &["--chaos", "duplicate=1%"],
+    );
+    let status = running.exit();
+    assert!(!status.success(), "{status}");
+    let stderr = running.stderr();
+    assert!(
+        stderr.contains("--chaos needs the admin route POST /n/<id>/chaos on a keyed node"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn open_mode_starts_with_a_chaos_flag_and_livez_answers() {
+    let _port = port();
+    let dir = scratch();
+    let rt = runtime();
+    if rt.block_on(TcpListener::bind("0.0.0.0:8080")).is_err() {
+        panic!("ABORTED port 8080 is busy");
+    }
+    let mut running = spawn_args(dir.path(), &[], &["--chaos", "duplicate=100%"]);
+    let http = Client::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(status) = running.0.try_wait().expect("try wait") {
+            panic!("the binary exited with {status}");
+        }
+        let alive = rt.block_on(http.get(format!("{URL}/livez")).send());
+        if alive.is_ok_and(|r| r.status() == StatusCode::OK) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the binary is not alive");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let stderr = running.stderr();
+    assert!(
+        stderr.contains("warning: --chaos has no direct links in open mode; nothing is injected"),
+        "{stderr}"
+    );
 }

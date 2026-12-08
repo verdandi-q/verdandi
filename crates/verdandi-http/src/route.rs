@@ -96,6 +96,14 @@ fn parse_hop(addr: &str) -> Option<(u64, u64)> {
     Some((to.parse().ok()?, u64::from_str_radix(path, 16).ok()?))
 }
 
+fn invalid_hop() -> Fail {
+    Fail::new(
+        StatusCode::FORBIDDEN,
+        "the hop header is not valid",
+        "send the request without the hop header",
+    )
+}
+
 impl Route {
     pub(crate) fn of(
         cluster: Option<Extension<Arc<Cluster>>>,
@@ -107,37 +115,46 @@ impl Route {
         let Some(peers) = cluster.peers.as_ref().map(|peers| peers()) else {
             return Ok(None);
         };
-        let hop = match headers.get(HOP) {
-            None => false,
-            Some(value) => {
+        let hop = {
+            let sent = headers
+                .get(HOP_PATH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| u64::from_str_radix(v, 16).ok());
+            let mut error = None;
+            let mut hop = false;
+            for value in headers.get_all(HOP) {
                 let sealed = value
                     .to_str()
                     .ok()
                     .and_then(|text| STANDARD.decode(text).ok())
                     .unwrap_or_default();
-                let hello = cluster.accept(&sealed)?.0;
-                let Some((target, path)) = parse_hop(&hello.addr) else {
-                    return Err(Fail::new(
-                        StatusCode::FORBIDDEN,
-                        "the hop header is not valid",
-                        "send the request without the hop header",
-                    ));
+                let hello = match cluster.accept(&sealed) {
+                    Ok((hello, _)) => hello,
+                    Err(fail) => {
+                        error.get_or_insert(fail);
+                        continue;
+                    }
                 };
-                let sent = headers
-                    .get(HOP_PATH)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| u64::from_str_radix(v, 16).ok());
+                let Some((target, path)) = parse_hop(&hello.addr) else {
+                    error.get_or_insert_with(invalid_hop);
+                    continue;
+                };
                 if target != peers.me
                     || sent != Some(path)
                     || hello.sent_ms.abs_diff(now_ms()) > HOP_SKEW_MS
                 {
-                    return Err(Fail::new(
-                        StatusCode::FORBIDDEN,
-                        "the hop header is not valid",
-                        "send the request without the hop header",
-                    ));
+                    error.get_or_insert_with(invalid_hop);
+                    continue;
                 }
+                hop = true;
+                break;
+            }
+            if hop {
                 true
+            } else if let Some(fail) = error {
+                return Err(fail);
+            } else {
+                false
             }
         };
         let authorization = headers
@@ -156,7 +173,7 @@ impl Route {
         !self.hop && receipt.issuer() != self.peers.me
     }
 
-    fn token(&self, to: u64, path: u64) -> Option<String> {
+    fn tokens(&self, to: u64, path: u64) -> Option<Vec<String>> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
         let hello = Hello {
             node: self.peers.me,
@@ -165,9 +182,14 @@ impl Route {
             sent_ms: u64::try_from(now.as_millis()).ok()?,
             cluster: None,
         };
-        seal(&self.cluster.key.current, &hello)
-            .ok()
+        let tokens: Vec<String> = self
+            .cluster
+            .key
+            .all()
+            .filter_map(|key| seal(key, &hello).ok())
             .map(|sealed| STANDARD.encode(sealed))
+            .collect();
+        (!tokens.is_empty()).then_some(tokens)
     }
 
     pub(crate) fn me(&self) -> u64 {
@@ -186,9 +208,11 @@ impl Route {
         let path_id = fingerprint(method.as_str(), path);
         let mut request = client()
             .request(method, format!("http://{addr}{path}"))
-            .header(HOP, self.token(id, path_id)?)
             .header(HOP_PATH, format!("{path_id:016x}"))
             .header(header::CONTENT_TYPE, "application/json");
+        for token in self.tokens(id, path_id)? {
+            request = request.header(HOP, token);
+        }
         if let Some(authorization) = self.authorization.as_deref() {
             request = request.header(header::AUTHORIZATION, authorization);
         }
@@ -217,8 +241,10 @@ impl Route {
         let path_id = fingerprint(Method::GET.as_str(), path);
         let mut request = query_client()
             .request(Method::GET, format!("http://{addr}{path}"))
-            .header(HOP, self.token(id, path_id)?)
             .header(HOP_PATH, format!("{path_id:016x}"));
+        for token in self.tokens(id, path_id)? {
+            request = request.header(HOP, token);
+        }
         if let Some(authorization) = self.authorization.as_deref() {
             request = request.header(header::AUTHORIZATION, authorization);
         }
@@ -290,26 +316,33 @@ impl Route {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use verdandi_core::keys::Keys;
+    use verdandi_net::open_any_with_key;
 
     const KEY: &[u8; 32] = b"0123456789abcdef0123456789abcdef";
+    const NEXT: &[u8; 32] = b"fedcba9876543210fedcba9876543210";
     const ME: u64 = 7;
 
+    fn peers() -> Peers {
+        Peers {
+            me: ME,
+            addrs: BTreeMap::new(),
+            leaders: BTreeSet::new(),
+        }
+    }
+
     fn cluster() -> Arc<Cluster> {
+        cluster_with(Keys::single(KEY.to_vec()))
+    }
+
+    fn cluster_with(keys: Keys) -> Arc<Cluster> {
         Arc::new(
-            Cluster::new(
-                KEY.to_vec(),
-                Box::new(|_| Vec::new()),
-                Box::new(String::new),
-            )
-            .with_peers(Box::new(|| Peers {
-                me: ME,
-                addrs: BTreeMap::new(),
-                leaders: BTreeSet::new(),
-            })),
+            Cluster::new_with_sealer(keys, Box::new(|_, _| Vec::new()), Box::new(String::new))
+                .with_peers(Box::new(peers)),
         )
     }
 
-    fn sealed_hop(target: u64, path: u64, sent_ms: u64) -> Vec<u8> {
+    fn sealed_with(key: &[u8], target: u64, path: u64, sent_ms: u64) -> Vec<u8> {
         let hello = Hello {
             node: ME,
             addr: format!("{HOP_PREFIX}{target}:{path:016x}"),
@@ -317,12 +350,24 @@ mod tests {
             sent_ms,
             cluster: None,
         };
-        seal(KEY, &hello).unwrap()
+        seal(key, &hello).unwrap()
+    }
+
+    fn sealed_hop(target: u64, path: u64, sent_ms: u64) -> Vec<u8> {
+        sealed_with(KEY, target, path, sent_ms)
     }
 
     fn hop_headers(hop: &[u8], path: u64) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(HOP, STANDARD.encode(hop).parse().unwrap());
+        headers.insert(HOP_PATH, format!("{path:016x}").parse().unwrap());
+        headers
+    }
+
+    fn two_hop_headers(first: &[u8], second: &[u8], path: u64) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.append(HOP, STANDARD.encode(first).parse().unwrap());
+        headers.append(HOP, STANDARD.encode(second).parse().unwrap());
         headers.insert(HOP_PATH, format!("{path:016x}").parse().unwrap());
         headers
     }
@@ -339,6 +384,62 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(route.hop);
+    }
+
+    #[test]
+    fn a_ring_receiver_accepts_a_hop_sealed_with_either_key() {
+        let path = fingerprint("GET", "/s/orders");
+        let old = sealed_with(KEY, ME, path, now_ms());
+        let new = sealed_with(NEXT, ME, path, now_ms());
+        let headers = two_hop_headers(&old, &new, path);
+        let keys = Keys::new(KEY.to_vec(), Some(NEXT.to_vec())).unwrap();
+        let route = Route::of(Some(Extension(cluster_with(keys))), &headers)
+            .unwrap()
+            .unwrap();
+        assert!(route.hop);
+    }
+
+    #[test]
+    fn a_promoted_receiver_opens_the_second_hop_token() {
+        let path = fingerprint("GET", "/s/orders");
+        let old = sealed_with(KEY, ME, path, now_ms());
+        let new = sealed_with(NEXT, ME, path, now_ms());
+        let promoted = || cluster_with(Keys::single(NEXT.to_vec()));
+        let headers = two_hop_headers(&old, &new, path);
+        let route = Route::of(Some(Extension(promoted())), &headers)
+            .unwrap()
+            .unwrap();
+        assert!(route.hop);
+        let single = hop_headers(&old, path);
+        assert_eq!(
+            refused(Route::of(Some(Extension(promoted())), &single)),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn a_two_key_sender_seals_the_hop_with_each_ring_key() {
+        let path = fingerprint("GET", "/s/orders");
+        let keys = Keys::new(KEY.to_vec(), Some(NEXT.to_vec())).unwrap();
+        let route = Route::of(Some(Extension(cluster_with(keys))), &HeaderMap::new())
+            .unwrap()
+            .unwrap();
+        let tokens = route.tokens(ME, path).unwrap();
+        assert_eq!(tokens.len(), 2);
+        let addr = format!("{HOP_PREFIX}{ME}:{path:016x}");
+        let mut opened = Vec::new();
+        for token in &tokens {
+            let sealed = STANDARD.decode(token).unwrap();
+            if let Ok((hello, _)) = open_any_with_key(&Keys::single(NEXT.to_vec()), &sealed) {
+                assert_eq!(hello.addr, addr);
+                opened.push("next");
+            } else {
+                let (hello, _) = open_any_with_key(&Keys::single(KEY.to_vec()), &sealed).unwrap();
+                assert_eq!(hello.addr, addr);
+                opened.push("current");
+            }
+        }
+        assert_eq!(opened, ["current", "next"]);
     }
 
     #[test]

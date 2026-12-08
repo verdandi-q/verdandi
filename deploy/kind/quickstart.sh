@@ -105,7 +105,7 @@ fi
 "$KIND" delete cluster --name "$NAME" >/dev/null 2>&1 || true
 
 mkdir -p "$ROOT/target"
-CONFIG="$ROOT/target/quickstart-kind.yaml"
+CONFIG="$ROOT/target/quickstart-$NAME-kind.yaml"
 {
   echo "kind: Cluster"
   echo "apiVersion: kind.x-k8s.io/v1alpha4"
@@ -142,10 +142,14 @@ elif [ -x "$ROOT/target/debug/verdandi" ]; then
 elif command -v verdandi >/dev/null; then
   VD="$(command -v verdandi)"
 else
-  fail "no verdandi binary for keygen"
+  VD=""
 fi
 
-GEN="$("$VD" keygen)"
+if [ -n "$VD" ]; then
+  GEN="$("$VD" keygen)"
+else
+  GEN="$(docker run --rm "$IMAGE" keygen)"
+fi
 CLUSTER_KEY="$(printf '%s\n' "$GEN" | sed -n 's/^VERDANDI_CLUSTER_KEY=//p' | head -1)"
 TOKEN="$(printf '%s\n' "$GEN" | sed -n 's/^admin token: //p' | head -1)"
 [ -n "$CLUSTER_KEY" ] || fail "keygen printed no key"
@@ -240,7 +244,7 @@ PHASE=publish
 PUB_START="$(date +%s)"
 PUB_END=$((PUB_START + 30))
 [ "$PUB_END" -gt "$DEADLINE" ] && PUB_END=$DEADLINE
-PUB_FILE="$ROOT/target/quickstart-publish.json"
+PUB_FILE="$ROOT/target/quickstart-$NAME-publish.json"
 PUB=
 PUB_CODE=
 PUB_503=0

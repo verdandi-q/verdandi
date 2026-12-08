@@ -3661,6 +3661,11 @@ impl<F: Fs + Clone> Engine<F> {
                     .filter(|(_, owner)| **owner == path)
                     .map(|(segment, _)| *segment)
                     .collect();
+                if let Some(stored) = &self.stored
+                    && !segments.is_subset(stored)
+                {
+                    continue;
+                }
                 let pinned = segments
                     .iter()
                     .filter(|segment| copies.get(segment).is_some_and(|n| *n > 1))

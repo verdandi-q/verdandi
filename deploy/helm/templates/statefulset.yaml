@@ -55,6 +55,13 @@ spec:
                 secretKeyRef:
                   name: {{ required "set clusterKey.secretName" .Values.clusterKey.secretName }}
                   key: {{ .Values.clusterKey.secretKey }}
+            {{- if .Values.clusterKey.nextSecretName }}
+            - name: VERDANDI_NEXT_CLUSTER_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.clusterKey.nextSecretName }}
+                  key: {{ .Values.clusterKey.nextSecretKey | default "key" }}
+            {{- end }}
             - name: VERDANDI_CLUSTER_URL
               value: http://{{ include "verdandi.name" . }}-hello.{{ .Release.Namespace }}.svc:8080
             {{- if .Values.backupUrl }}

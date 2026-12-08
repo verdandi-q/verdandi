@@ -209,6 +209,7 @@ fn a_third_key_is_refused() {
     );
     let client = Client::new();
     let token = admin_token(OLD.as_bytes());
+    let third = admin_token(THIRD.as_bytes());
     let a_id = rt.block_on(until("the first node founds one member", 150, async || {
         let a = status(&client, ips[0], &token).await?;
         (a.1 == Some(a.0) && a.2 == BTreeSet::from([a.0])).then_some(a.0)
@@ -225,10 +226,59 @@ fn a_third_key_is_refused() {
                 "a node joined with a third key"
             );
         }
-        if let Some(c) = rt.block_on(status(&client, ips[1], &token)) {
+        if let Some(c) = rt.block_on(status(&client, ips[1], &third)) {
             assert!(
                 !c.2.contains(&a_id),
                 "the third-key node joined the cluster"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+#[test]
+fn a_promoted_node_is_refused_by_an_unpromoted_cluster() {
+    let _port = port();
+    let rt = runtime();
+    rt.block_on(free_port());
+    let dirs = [scratch(), scratch()];
+    let ips = ["127.0.0.5", "127.0.0.6"];
+    let url = format!("http://{}:8080", ips[0]);
+    let _a = spawn_node(
+        dirs[0].path(),
+        &url,
+        ips[0],
+        &[("VERDANDI_CLUSTER_KEY", OLD)],
+    );
+    let _c = spawn_node(
+        dirs[1].path(),
+        &url,
+        ips[1],
+        &[("VERDANDI_CLUSTER_KEY", NEW)],
+    );
+    let client = Client::new();
+    let token = admin_token(OLD.as_bytes());
+    let a_id = rt.block_on(until("the first node founds one member", 150, async || {
+        let a = status(&client, ips[0], &token).await?;
+        (a.1 == Some(a.0) && a.2 == BTreeSet::from([a.0])).then_some(a.0)
+    }));
+    rt.block_on(until("the promoted node serves", 60, async || {
+        ready(&client, ips[1]).await.then_some(())
+    }));
+    let promoted = admin_token(NEW.as_bytes());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if let Some(a) = rt.block_on(status(&client, ips[0], &token)) {
+            assert_eq!(
+                a.2,
+                BTreeSet::from([a_id]),
+                "a promoted node joined the old cluster"
+            );
+        }
+        if let Some(c) = rt.block_on(status(&client, ips[1], &promoted)) {
+            assert!(
+                !c.2.contains(&a_id),
+                "the promoted node is in the old cluster"
             );
         }
         std::thread::sleep(Duration::from_millis(500));

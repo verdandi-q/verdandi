@@ -181,6 +181,18 @@ pub fn human(command: &Command, bytes: &[u8]) -> Result<String, String> {
                 None => Ok("list waits\n".to_owned()),
             }
         }
+        Command::NodeChaos { .. } => {
+            let value = parse(bytes)?;
+            let chaos = value
+                .get("chaos")
+                .and_then(|chaos| chaos.as_str())
+                .unwrap_or_default();
+            if chaos.is_empty() {
+                Ok("chaos off\n".to_owned())
+            } else {
+                Ok(format!("chaos {chaos}\n"))
+            }
+        }
         Command::AdminToken { .. } => Ok(String::new()),
     }
 }

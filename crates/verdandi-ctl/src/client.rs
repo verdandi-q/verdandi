@@ -415,6 +415,28 @@ impl Client {
                 )
                 .await
             }
+            Command::NodeChaos { node, spec } => match spec {
+                Some(spec) => {
+                    self.send(
+                        Method::POST,
+                        &format!("/n/{node}/chaos"),
+                        &[],
+                        Some(spec.clone().into_bytes()),
+                        vec![("content-type".to_owned(), "text/plain".to_owned())],
+                    )
+                    .await
+                }
+                None => {
+                    self.send(
+                        Method::GET,
+                        &format!("/n/{node}/chaos"),
+                        &[],
+                        None,
+                        Vec::new(),
+                    )
+                    .await
+                }
+            },
             Command::AdminToken { .. } => {
                 Err(Failure::Usage("admin-token makes no request".to_owned()))
             }

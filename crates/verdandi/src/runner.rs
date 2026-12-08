@@ -1015,6 +1015,7 @@ impl Runner {
             .with_auth(Box::new(read_auth))
             .with_propose(Box::new(offer))
             .with_random(Box::new(random))
+            .with_chaos(self.net.chaos())
     }
 
     pub async fn failed(&self) {
@@ -1052,6 +1053,10 @@ impl Runner {
 
     pub fn leader(&self) -> Option<u64> {
         self.seen.lock().unwrap().leader
+    }
+
+    pub fn set_chaos(&self, spec: verdandi_core::chaos::Spec) {
+        self.net.chaos().set(spec);
     }
 
     pub fn members(&self) -> BTreeSet<u64> {
@@ -1298,8 +1303,10 @@ impl Driver {
         self.deliver(effects, frames, now, &mut |to, msg, wire| {
             net.send(to, msg, wire)
         })?;
+        let leader = self.node.raft.leader();
         let mut seen = self.seen.lock().unwrap();
-        seen.leader = self.node.raft.leader();
+        seen.leader = leader;
+        self.net.chaos().leader(leader.unwrap_or(0));
         let meta = self.node.raft.meta();
         seen.members = meta.members.clone();
         seen.leaders = meta.segments.values().map(|s| s.leader).collect();
@@ -2483,8 +2490,7 @@ async fn hello_round(
         match client.post(&target).body(body).send().await {
             Ok(reply) if reply.status().is_success() => {
                 let bytes = reply.bytes().await;
-                let Some(reply) = bytes.ok().and_then(|b| open_members_any(&keys, &b).ok())
-                else {
+                let Some(reply) = bytes.ok().and_then(|b| open_members_any(&keys, &b).ok()) else {
                     warn!("hello reply is not valid");
                     return;
                 };

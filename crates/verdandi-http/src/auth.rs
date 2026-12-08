@@ -148,6 +148,12 @@ fn need(method: &Method, path: &str, group: Option<&str>) -> Option<Need> {
     if path == "/metrics" {
         return get.then_some(Need::AnyOf(Permission::Nodes));
     }
+    if path.starts_with("/n/")
+        && path.ends_with("/chaos")
+        && matches!(*method, Method::GET | Method::POST)
+    {
+        return Some(Need::Admin);
+    }
     if path.starts_with("/n/") {
         return (get || *method == Method::POST).then_some(Need::AnyOf(Permission::Nodes));
     }

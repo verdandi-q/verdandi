@@ -181,6 +181,13 @@ async fn a_ring_refuses_a_node_with_a_third_key() {
 }
 
 #[tokio::test]
+async fn an_unpromoted_and_a_promoted_node_refuse_each_other() {
+    let (c, s) = pair_any(&Keys::single(KEY.to_vec()), &Keys::single(NEXT.to_vec())).await;
+    assert!(c.is_err());
+    assert!(s.is_err());
+}
+
+#[tokio::test]
 async fn a_length_over_the_noise_limit_closes_the_link() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (mut s, _t, mut link) = raw_peer(&listener).await;

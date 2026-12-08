@@ -1,6 +1,7 @@
 pub mod answers;
 pub mod auth;
 pub mod bounds;
+pub mod chaos;
 pub mod cluster;
 pub mod filter;
 pub mod group;

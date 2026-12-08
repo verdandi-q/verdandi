@@ -8,6 +8,8 @@ zoneSpread:
 clusterKey:
   secretName: ""
   secretKey: key
+  nextSecretName: ""
+  nextSecretKey: key
 backupUrl: ""
 persistence:
   size: 100Gi

@@ -1,14 +1,17 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Extension, Path, Query};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::oneshot;
+use verdandi_core::chaos::Spec;
 
 use crate::error::Fail;
 use crate::hello::{Cluster, bearer_key};
@@ -145,4 +148,74 @@ pub async fn accept_loss(
         Reply::Accept { quorum: false, .. } => Ok(Json(json!({ "list": "waits" })).into_response()),
         _ => Ok(Json(json!({ "accepted": node })).into_response()),
     }
+}
+
+fn unknown_node() -> Fail {
+    Fail::new(
+        StatusCode::NOT_FOUND,
+        "this node does not know that node",
+        "use an id from GET /",
+    )
+}
+
+fn no_chaos() -> Fail {
+    Fail::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "chaos is not available on this node",
+        "send the request to the node that runs the cluster runner",
+    )
+}
+
+fn millis(value: Option<Duration>) -> Option<u64> {
+    value.and_then(|duration| u64::try_from(duration.as_millis()).ok())
+}
+
+fn chaos_json(spec: &Spec) -> Value {
+    json!({
+        "chaos": spec.canonical(),
+        "leader_loss_ms": millis(spec.leader_loss),
+        "duplicate_percent": f64::from(spec.duplicate_bp) / 100.0,
+        "ack_delay_ms": millis(spec.ack_delay),
+        "fetch_drop_percent": f64::from(spec.fetch_drop_bp) / 100.0,
+    })
+}
+
+pub async fn chaos_get(
+    Extension(cluster): Extension<Arc<Cluster>>,
+    headers: HeaderMap,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Response, Fail> {
+    let route = gate(&cluster, &headers)?;
+    let node = node_id(path)?;
+    let me = route.as_ref().map_or(0, |r| r.me());
+    if node != me {
+        return Err(unknown_node());
+    }
+    let chaos = cluster.chaos.as_ref().ok_or_else(no_chaos)?;
+    Ok(Json(chaos_json(&chaos.spec())).into_response())
+}
+
+pub async fn chaos_set(
+    Extension(cluster): Extension<Arc<Cluster>>,
+    headers: HeaderMap,
+    path: Result<Path<String>, PathRejection>,
+    body: Bytes,
+) -> Result<Response, Fail> {
+    let route = gate(&cluster, &headers)?;
+    let node = node_id(path)?;
+    let me = route.as_ref().map_or(0, |r| r.me());
+    if node != me {
+        return Err(unknown_node());
+    }
+    let chaos = cluster.chaos.as_ref().ok_or_else(no_chaos)?;
+    let text = std::str::from_utf8(&body).map_err(|_| {
+        Fail::bad(
+            "the chaos spec is not UTF-8",
+            "send name=value pairs, e.g. duplicate=1%",
+        )
+    })?;
+    let spec = verdandi_core::chaos::parse(text)
+        .map_err(|error| Fail::bad(error, "send name=value pairs, e.g. duplicate=1%"))?;
+    chaos.set(spec);
+    Ok(Json(chaos_json(&spec)).into_response())
 }

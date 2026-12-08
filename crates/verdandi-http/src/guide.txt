@@ -168,6 +168,11 @@ Reading a user or a role needs the Users permission; adding, changing or removin
 GET /metrics needs the Nodes permission.
 The /n/ routes and GET /s/_vd.status need the Nodes permission too.
 Send the administrator token as the bearer on the Nodes routes.
+POST /n/{node}/chaos arms a fault on this node and needs the administrator token.
+The body is a comma-separated list of faults such as
+leader-loss=3s,duplicate=1%,ack-delay=2s,fetch-drop=1%.
+GET /n/{node}/chaos returns the armed spec. An empty POST disables every fault.
+The admin route arms it on a cluster node, and --chaos "<spec>" is accepted at startup only for a single node, which has no direct links.
 GET / with Accept: text/plain gives this guide and stays open.
 GET / as JSON needs the Nodes permission when tokens are on.
 While a cluster rotates its key, two keys can be live. Set the next key on every

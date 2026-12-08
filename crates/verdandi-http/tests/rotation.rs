@@ -52,10 +52,25 @@ fn responder() -> Box<dyn Fn(Hello) -> Vec<u8> + Send + Sync> {
     Box::new(move |_| reply.clone())
 }
 
+type Sealer = Box<dyn Fn(Hello, &[u8]) -> Vec<u8> + Send + Sync>;
+
+fn sealer() -> Sealer {
+    Box::new(|_, key| {
+        seal_members(
+            key,
+            &Reply {
+                cluster: None,
+                members: vec![(1, "10.0.0.1:7946".into(), true)],
+            },
+        )
+        .unwrap()
+    })
+}
+
 fn cluster() -> Cluster {
-    Cluster::new_with_keys(
+    Cluster::new_with_sealer(
         Keys::new(OLD.to_vec(), Some(NEW.to_vec())).unwrap(),
-        responder(),
+        sealer(),
         Box::new(|| "{}".into()),
     )
 }

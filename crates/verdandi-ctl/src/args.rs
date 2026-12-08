@@ -49,6 +49,7 @@ pub const HELP: &str = concat!(
     "  node show ID\n",
     "  node drain ID\n",
     "  node accept-loss ID --confirm ID\n",
+    "  node chaos ID [SPEC]\n",
     "  admin-token [--key KEY | --key-file F]\n",
 );
 
@@ -189,6 +190,10 @@ pub enum Command {
     NodeAcceptLoss {
         node: String,
         confirm: String,
+    },
+    NodeChaos {
+        node: String,
+        spec: Option<String>,
     },
     AdminToken {
         key: Option<String>,
@@ -746,7 +751,7 @@ fn whoami(args: &[String]) -> Result<Command, Usage> {
 fn node(args: &[String]) -> Result<Command, Usage> {
     let (sub, rest) = args
         .split_first()
-        .ok_or_else(|| Usage("node needs show, drain or accept-loss".to_owned()))?;
+        .ok_or_else(|| Usage("node needs show, drain, accept-loss or chaos".to_owned()))?;
     match sub.as_str() {
         "show" => Ok(Command::NodeShow {
             node: node_id(one(rest, "node show", "node id")?)?,
@@ -781,8 +786,28 @@ fn node(args: &[String]) -> Result<Command, Usage> {
             }
             Ok(Command::NodeAcceptLoss { node, confirm })
         }
+        "chaos" => {
+            let mut node = None;
+            let mut spec = None;
+            for arg in rest {
+                if arg.starts_with('-') {
+                    return Err(Usage(format!("node chaos does not take {arg}")));
+                }
+                if node.is_none() {
+                    node = Some(node_id(arg.clone())?);
+                } else if spec.is_none() {
+                    spec = Some(arg.clone());
+                } else {
+                    return Err(Usage(
+                        "node chaos takes a node id and an optional spec".to_owned(),
+                    ));
+                }
+            }
+            let node = node.ok_or_else(|| Usage("node chaos needs a node id".to_owned()))?;
+            Ok(Command::NodeChaos { node, spec })
+        }
         other => Err(Usage(format!(
-            "node does not take {other}; use show, drain or accept-loss"
+            "node does not take {other}; use show, drain, accept-loss or chaos"
         ))),
     }
 }

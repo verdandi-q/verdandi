@@ -72,11 +72,15 @@ On scale-in, the lifecycle hook `verdandi-stop` holds the instance. A small serv
 
 ## Rotate the cluster key
 
-A rotation takes two rolls. Set `VERDANDI_NEXT_CLUSTER_KEY` to the new key and keep `VERDANDI_CLUSTER_KEY` on the old key:
+A rotation takes two rolls. The Helm chart reads the next key from `clusterKey.nextSecretName` (and
+`clusterKey.nextSecretKey`, default `key`). Set those on every node and roll. On ECS, EC2 or a bare
+container, set `VERDANDI_NEXT_CLUSTER_KEY` to the new key and keep `VERDANDI_CLUSTER_KEY` on the old key:
 
-1. Set `VERDANDI_NEXT_CLUSTER_KEY=<new>` on every node and roll. Every node now accepts the old key and the new key. The backup namespace stays on the old key.
-2. Set `VERDANDI_CLUSTER_KEY=<new>` and remove `VERDANDI_NEXT_CLUSTER_KEY` on every node and roll. The backup namespace moves to the new key.
+1. Set the next key on every node and roll: `clusterKey.nextSecretName=<new secret>` with Helm, or `VERDANDI_NEXT_CLUSTER_KEY=<new>` without it. Every node now accepts the old key and the new key. The backup namespace stays on the old key.
+2. Point `clusterKey.secretName` at the new secret and clear `clusterKey.nextSecretName` (or set `VERDANDI_CLUSTER_KEY=<new>` and remove `VERDANDI_NEXT_CLUSTER_KEY`) on every node and roll. The backup namespace moves to the new key.
 3. The old backup stays frozen under the old prefix. It is readable only with the old key. The two namespaces never merge.
+
+During the second roll, nodes still on the old key and nodes already promoted back up under different prefixes. A restore taken mid-roll needs the namespace of the key the node starts with.
 
 The startup log shows the fingerprint of each key, never the key itself. The `GET /` warnings also name the rotation while the next key is live.
 

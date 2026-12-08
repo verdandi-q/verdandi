@@ -12,6 +12,7 @@ use serde_json::json;
 use verdandi_core::auth::{
     TokenRecord, admin_token, digests_equal, hash_secret, hkdf_sha256, parse,
 };
+use verdandi_core::chaos::Chaos;
 use verdandi_core::group::GroupStats;
 use verdandi_core::keys::{Keys, fingerprint};
 use verdandi_net::{Hello, open_any_with_key};
@@ -37,6 +38,7 @@ type DebtFn = Box<dyn Fn() -> u64 + Send + Sync>;
 type ZonesFn = Box<dyn Fn() -> (usize, usize) + Send + Sync>;
 type FailingFn = Box<dyn Fn() -> Vec<(String, usize)> + Send + Sync>;
 type GroupsFn = Box<dyn Fn() -> Vec<(String, GroupStats)> + Send + Sync>;
+type SealerFn = Box<dyn Fn(Hello, &[u8]) -> Vec<u8> + Send + Sync>;
 
 pub type AuditFn = Box<dyn Fn(String) + Send + Sync>;
 
@@ -44,11 +46,12 @@ pub struct Cluster {
     pub(crate) key: Keys,
     pub(crate) peers: Option<PeersFn>,
     pub(crate) http_ports: BTreeMap<u64, u16>,
-    hello: Box<dyn Fn(Hello, &[u8]) -> Vec<u8> + Send + Sync>,
+    hello: SealerFn,
     status: Box<dyn Fn() -> String + Send + Sync>,
     seen: Mutex<HashMap<u64, Instant>>,
     pub(crate) health: Option<Health>,
     pub(crate) ask: Option<crate::nodes::Ask>,
+    pub(crate) chaos: Option<Arc<Chaos>>,
     pub(crate) scale: Option<Box<dyn Fn() -> (usize, u8) + Send + Sync>>,
     pub(crate) copies: Option<CopiesFn>,
     pub(crate) pressure: Option<PressureFn>,
@@ -76,24 +79,12 @@ impl Cluster {
         hello: Box<dyn Fn(Hello) -> Vec<u8> + Send + Sync>,
         status: Box<dyn Fn() -> String + Send + Sync>,
     ) -> Cluster {
-        Cluster::new_with_sealer(
-            Keys::single(key),
-            Box::new(move |h, _key| hello(h)),
-            status,
-        )
-    }
-
-    pub fn new_with_keys(
-        key: Keys,
-        hello: Box<dyn Fn(Hello) -> Vec<u8> + Send + Sync>,
-        status: Box<dyn Fn() -> String + Send + Sync>,
-    ) -> Cluster {
-        Cluster::new_with_sealer(key, Box::new(move |h, _key| hello(h)), status)
+        Cluster::new_with_sealer(Keys::single(key), Box::new(move |h, _key| hello(h)), status)
     }
 
     pub fn new_with_sealer(
         key: Keys,
-        hello: Box<dyn Fn(Hello, &[u8]) -> Vec<u8> + Send + Sync>,
+        hello: SealerFn,
         status: Box<dyn Fn() -> String + Send + Sync>,
     ) -> Cluster {
         Cluster {
@@ -105,6 +96,7 @@ impl Cluster {
             seen: Mutex::default(),
             health: None,
             ask: None,
+            chaos: None,
             scale: None,
             copies: None,
             pressure: None,
@@ -129,6 +121,11 @@ impl Cluster {
 
     pub fn with_ask(mut self, ask: crate::nodes::Ask) -> Cluster {
         self.ask = Some(ask);
+        self
+    }
+
+    pub fn with_chaos(mut self, chaos: Arc<Chaos>) -> Cluster {
+        self.chaos = Some(chaos);
         self
     }
 

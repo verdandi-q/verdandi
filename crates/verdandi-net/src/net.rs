@@ -9,6 +9,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
+use verdandi_core::chaos::{Chaos, Spec};
 use verdandi_core::keys::Keys;
 use verdandi_node::Msg;
 
@@ -29,7 +30,7 @@ pub struct Wire {
     pub version: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 enum Env {
     Direct(Option<ClusterId>, Wire, Msg),
     Relay(Option<ClusterId>, u64, u64, Wire, Msg),
@@ -107,7 +108,13 @@ struct Inner {
     cluster: Mutex<Option<ClusterId>>,
     serials: AtomicU64,
     accept: Mutex<Option<JoinHandle<()>>>,
+    chaos: Mutex<Armed>,
     tx: mpsc::Sender<(u64, Wire, Msg)>,
+}
+
+struct Armed {
+    chaos: Arc<Chaos>,
+    start: Instant,
 }
 
 #[derive(Clone)]
@@ -140,6 +147,10 @@ impl Net {
             cluster: Mutex::default(),
             serials: AtomicU64::new(0),
             accept: Mutex::default(),
+            chaos: Mutex::new(Armed {
+                chaos: Arc::new(Chaos::new(Spec::default())),
+                start: Instant::now(),
+            }),
             tx,
         }));
         let accepting = net.clone();
@@ -196,6 +207,17 @@ impl Net {
         *self.0.cluster.lock().unwrap() = id;
     }
 
+    pub fn set_chaos(&self, chaos: Arc<Chaos>) {
+        *self.0.chaos.lock().unwrap() = Armed {
+            chaos,
+            start: Instant::now(),
+        };
+    }
+
+    pub fn chaos(&self) -> Arc<Chaos> {
+        self.0.chaos.lock().unwrap().chaos.clone()
+    }
+
     pub fn linked(&self, id: u64) -> bool {
         self.0.linked_peer(id).is_some()
     }
@@ -222,8 +244,39 @@ impl Net {
             self.0.relay(to, msg, wire);
             return;
         };
+        let chaos = self.chaos();
+        if self.0.chaos_cut(to) {
+            return;
+        }
+        if fetch_kind(&msg) && chaos.fetch_drop() {
+            return;
+        }
         let cluster = *self.0.cluster.lock().unwrap();
-        self.0.push(&peer, Env::Direct(cluster, wire, msg));
+        let delay = if ack_kind(&msg) {
+            chaos.ack_delay()
+        } else {
+            None
+        };
+        let again = chaos.duplicate();
+        let env = Env::Direct(cluster, wire, msg);
+        if let Some(delay) = delay {
+            let net = self.clone();
+            tokio::spawn(async move {
+                sleep(delay).await;
+                net.0.push(&peer, env.clone());
+                if again {
+                    net.0.push(&peer, env);
+                }
+                if !peer.linked() {
+                    net.dial(to, peer.clone());
+                }
+            });
+            return;
+        }
+        self.0.push(&peer, env.clone());
+        if again {
+            self.0.push(&peer, env);
+        }
         if !peer.linked() {
             self.dial(to, peer);
         }
@@ -378,6 +431,11 @@ impl Inner {
             .cloned()
     }
 
+    fn chaos_cut(&self, peer: u64) -> bool {
+        let armed = self.chaos.lock().unwrap();
+        armed.chaos.cut_at(peer, armed.start.elapsed())
+    }
+
     fn is_blocked(&self, id: u64) -> bool {
         self.blocked.lock().unwrap().contains(&id)
     }
@@ -468,6 +526,9 @@ impl Inner {
         let Ok(env) = postcard::from_bytes::<Env>(bytes) else {
             return false;
         };
+        if matches!(env, Env::Direct(..)) && self.chaos_cut(from) {
+            return true;
+        }
         let theirs = match &env {
             Env::Direct(c, ..) | Env::Relay(c, ..) => *c,
             Env::Ping => None,
@@ -491,6 +552,108 @@ impl Inner {
                 }
                 true
             }
+        }
+    }
+}
+
+fn ack_kind(msg: &Msg) -> bool {
+    matches!(msg, Msg::Ack(..) | Msg::Acked(..) | Msg::Confirm(..))
+}
+
+fn fetch_kind(msg: &Msg) -> bool {
+    matches!(
+        msg,
+        Msg::Block { .. }
+            | Msg::BlockOk { .. }
+            | Msg::Ctl { .. }
+            | Msg::Seg(..)
+            | Msg::SegAsk(..)
+            | Msg::Records(..)
+            | Msg::RecordsAsk(..)
+            | Msg::MarksAsk
+            | Msg::MarksIs(..)
+            | Msg::Copied(..)
+            | Msg::VoteAsk(..)
+            | Msg::Vote(..)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use raft::eraftpb::Message;
+    use verdandi_core::cluster::view::{Head, State};
+    use verdandi_node::{Known, Marks};
+
+    use super::*;
+
+    fn head() -> Head {
+        Head {
+            restart: 0,
+            heartbeat: 0,
+            state: State::Alive,
+        }
+    }
+
+    fn block() -> Msg {
+        Msg::Block {
+            id: 1,
+            segment: (0, 0),
+            offset: 0,
+            bytes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn ack_kind_matches_only_ack_acked_and_confirm() {
+        for msg in [
+            Msg::Ack(1, 2, 3, 4),
+            Msg::Acked(1, true, 2),
+            Msg::Confirm(1, 2, 3, 4),
+        ] {
+            assert!(ack_kind(&msg), "{msg:?}");
+        }
+        for msg in [
+            Msg::Ping(head()),
+            Msg::Beat(1, 2),
+            block(),
+            Msg::IsrAsk(1, 2, 3, BTreeSet::new()),
+        ] {
+            assert!(!ack_kind(&msg), "{msg:?}");
+        }
+    }
+
+    #[test]
+    fn fetch_kind_matches_exactly_the_fetch_messages() {
+        for msg in [
+            block(),
+            Msg::BlockOk { id: 1, offset: 0 },
+            Msg::Ctl {
+                id: 1,
+                offset: 0,
+                bytes: Vec::new(),
+            },
+            Msg::Seg(1, None, Known::Unknown),
+            Msg::SegAsk(1, 2),
+            Msg::Records(Vec::new(), Marks::new(), false),
+            Msg::RecordsAsk(Marks::new(), None),
+            Msg::MarksAsk,
+            Msg::MarksIs(Marks::new(), Marks::new(), BTreeSet::new()),
+            Msg::Copied(1, 2, 3, false),
+            Msg::VoteAsk(1),
+            Msg::Vote(BTreeSet::new(), 1),
+        ] {
+            assert!(fetch_kind(&msg), "{msg:?}");
+        }
+        for msg in [
+            Msg::Ack(1, 2, 3, 4),
+            Msg::Acked(1, true, 2),
+            Msg::Confirm(1, 2, 3, 4),
+            Msg::Ping(head()),
+            Msg::Raft(Message::default()),
+        ] {
+            assert!(!fetch_kind(&msg), "{msg:?}");
         }
     }
 }

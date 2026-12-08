@@ -63,6 +63,7 @@ fn data_files(fs: &FaultFs) -> Vec<String> {
 fn file_with(fs: &FaultFs, needle: &[u8]) -> String {
     let holding: Vec<String> = data_files(fs)
         .into_iter()
+        .filter(|name| name.ends_with(".vdl"))
         .filter(|name| {
             let file = fs.open(&Path::new("/data").join(name)).expect("open");
             let mut bytes = vec![0; file.size().expect("size") as usize];

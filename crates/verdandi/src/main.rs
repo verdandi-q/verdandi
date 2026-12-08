@@ -116,7 +116,8 @@ fn keygen() -> anyhow::Result<()> {
 }
 
 fn main() -> anyhow::Result<()> {
-    match std::env::args().nth(1).as_deref() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
         Some("keygen") => return keygen(),
         Some("--version" | "-V") => {
             println!("verdandi {}", env!("CARGO_PKG_VERSION"));
@@ -124,10 +125,24 @@ fn main() -> anyhow::Result<()> {
         }
         _ => {}
     }
+    let chaos = if args.first().map(String::as_str) == Some("--chaos") {
+        let value = args
+            .get(1)
+            .ok_or_else(|| anyhow!("--chaos needs a value"))?;
+        Some(verdandi_core::chaos::parse(value).map_err(|error| anyhow!("{error}"))?)
+    } else {
+        None
+    };
     let cluster = cluster()?;
+    if cluster.is_some() && chaos.is_some() {
+        bail!("--chaos needs the admin route POST /n/<id>/chaos on a keyed node");
+    }
     let backup = backup(cluster.as_ref())?;
     if cluster.is_none() {
         eprintln!("warning: {OPEN_MODE}");
+        if chaos.is_some() {
+            eprintln!("warning: --chaos has no direct links in open mode; nothing is injected");
+        }
     }
     tracing_subscriber::fmt()
         .with_max_level(Level::INFO)

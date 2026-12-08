@@ -401,13 +401,19 @@ async fn root_warns_on_repair_debt_above_one_mib() {
 
 #[tokio::test]
 async fn root_warns_on_a_failing_push_target() {
-    let url = "http://example.com/hook";
+    let url = "https://example.com/hook/secret-token?x=1";
     let cluster = keyed().with_failing(Box::new(move || vec![(url.to_owned(), 3)]));
     let (_dir, node) = keyed_node(cluster).await;
     let warnings = warnings_of(&node).await;
     assert!(
         warnings.iter().any(|warning| warning
-            == "push target failing: http://example.com/hook failed 3 deliveries in a row"),
+            == "push target failing: https://example.com failed 3 deliveries in a row"),
+        "{warnings:?}"
+    );
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.contains("secret-token")),
         "{warnings:?}"
     );
     node.stop().await;

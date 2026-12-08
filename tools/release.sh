@@ -63,6 +63,10 @@ workspace_version() {
 }
 
 VERSION=$(workspace_version)
+if [[ -z $VERSION ]]; then
+  echo "release: no workspace version in Cargo.toml" >&2
+  exit 2
+fi
 
 case $PROFILE in
   release | dev) ;;

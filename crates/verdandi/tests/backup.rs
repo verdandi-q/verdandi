@@ -367,13 +367,13 @@ async fn in_a_cluster_exactly_one_holder_uploads_each_sealed_segment() {
             backup
         })
         .collect();
+    let mut seen: BTreeSet<SegmentId> = BTreeSet::new();
     let sealed = until("every copy seals and uploads", async || {
-        let mut sealed = BTreeSet::new();
         for m in &members {
-            sealed.extend(m.handle.sealed().await.unwrap());
+            seen.extend(m.handle.sealed().await.unwrap());
         }
         let sent: BTreeSet<SegmentId> = backups.iter().flat_map(Backup::uploaded).collect();
-        (sealed.len() >= 3 && sent == sealed).then_some(sealed)
+        (seen.len() >= 3 && sent == seen).then(|| seen.clone())
     })
     .await;
     sleep(Duration::from_secs(5)).await;

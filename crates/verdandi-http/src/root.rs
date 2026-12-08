@@ -18,6 +18,14 @@ const ABANDONED_MS: u64 = DAY_S * 1000;
 const REPAIR_DEBT_BYTES: u64 = 1 << 20;
 const PUSH_FAILURES: usize = 3;
 
+fn target_host(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return "a push target".to_owned();
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    format!("{scheme}://{host}")
+}
+
 #[derive(Serialize, ToSchema)]
 pub(crate) struct Status {
     node: Disk,
@@ -210,7 +218,8 @@ pub async fn root(
     {
         if streak >= PUSH_FAILURES {
             warnings.push(format!(
-                "push target failing: {url} failed {streak} deliveries in a row"
+                "push target failing: {} failed {streak} deliveries in a row",
+                target_host(&url)
             ));
         }
     }

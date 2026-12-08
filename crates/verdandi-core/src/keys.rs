@@ -1,9 +1,18 @@
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Keys {
     pub current: Vec<u8>,
     pub next: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for Keys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Keys")
+            .field("current", &fingerprint(&self.current))
+            .field("next", &self.next.as_deref().map(fingerprint))
+            .finish()
+    }
 }
 
 impl Keys {

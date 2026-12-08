@@ -1755,3 +1755,98 @@ fn a_stdin_body_over_16_mib_exits_2() {
     let output = child.wait_with_output().expect("wait for verdandictl");
     assert_eq!(output.status.code(), Some(2), "stderr: {}", stderr(&output));
 }
+
+fn reply_server(body: &'static str) -> (String, std::sync::mpsc::Receiver<String>) {
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("address");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut request = String::new();
+            loop {
+                let mut chunk = [0u8; 1024];
+                let n = match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                request.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                if let Some(end) = request.find("\r\n\r\n") {
+                    let head = request[..end].to_lowercase();
+                    let length = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if request.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            let _ = tx.send(request);
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    (format!("http://{addr}"), rx)
+}
+
+#[test]
+fn node_chaos_get_reaches_the_path_and_prints_the_spec() {
+    let (url, request) = reply_server(r#"{"chaos":"duplicate=1%"}"#);
+    let output = run(&["--url", &url, "node", "chaos", "7"]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output).trim(), "chaos duplicate=1%");
+    let request = request
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the request");
+    assert!(
+        request.starts_with("GET /n/7/chaos HTTP/1.1\r\n"),
+        "{request}"
+    );
+}
+
+#[test]
+fn node_chaos_post_sends_the_raw_spec_and_prints_off() {
+    let (url, request) = reply_server(r#"{"chaos":""}"#);
+    let output = run(&["--url", &url, "node", "chaos", "007", "duplicate=1%"]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output).trim(), "chaos off");
+    let request = request
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the request");
+    assert!(
+        request.starts_with("POST /n/7/chaos HTTP/1.1\r\n"),
+        "{request}"
+    );
+    let lower = request.to_lowercase();
+    assert!(lower.contains("content-type: text/plain\r\n"), "{request}");
+    assert!(request.ends_with("\r\n\r\nduplicate=1%"), "{request}");
+}
+
+#[test]
+fn node_chaos_without_an_id_or_with_extras_exits_2() {
+    let no_id = run(&["node", "chaos"]);
+    assert_eq!(no_id.status.code(), Some(2), "stderr: {}", stderr(&no_id));
+    let extras = run(&["node", "chaos", "7", "duplicate=1%", "extra"]);
+    assert_eq!(extras.status.code(), Some(2), "stderr: {}", stderr(&extras));
+}
+
+#[test]
+fn node_chaos_refuses_a_path_injection_id_before_any_request() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("address");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let output = run(&[
+        "--url",
+        &format!("http://{addr}"),
+        "node",
+        "chaos",
+        "../../n/1/drain",
+    ]);
+    assert_eq!(output.status.code(), Some(2), "stderr: {}", stderr(&output));
+    assert!(listener.accept().is_err(), "a request was made");
+}
