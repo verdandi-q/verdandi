@@ -103,10 +103,11 @@ pub(crate) fn answer(
     local: Local,
     peers: Vec<PeerAgg>,
     failed_peers: usize,
+    stale: usize,
     work: &Work,
     granted: &dyn Fn(&str) -> bool,
 ) -> Result<Reply, Fail> {
-    let _ = (local, peers, failed_peers, work, granted);
+    let _ = (local, peers, failed_peers, stale, work, granted);
     Err(no_engine())
 }
 
@@ -238,10 +239,13 @@ pub(crate) async fn local(work: Work) -> Result<Local, Fail> {
     let slots = layout(&main, grouped);
     let group_offset = usize::from(grouped);
     let skill = skills(&slots, group_offset);
-    let mut segments = Vec::<SegmentAgg>::new();
-    let expr = work.filter.as_ref().map(Filter::expr);
-    let mut cost = 0u64;
-    let mut horizon: Option<MessageId> = None;
+    let mut lease_segments = BTreeSet::<SegmentId>::new();
+    for led_segments in led_by_stream.values() {
+        lease_segments.extend(led_segments.iter().copied());
+    }
+    let _lease = work.handle.lease(lease_segments).await?;
+    let files_by_stream = work.handle.parquet_files_many(work.streams.clone()).await?;
+    let mut covered = BTreeMap::<SegmentId, Vec<(String, ParquetInfo)>>::new();
     for stream in &work.streams {
         let Some(led_segments) = led_by_stream.get(stream) else {
             continue;
@@ -249,101 +253,139 @@ pub(crate) async fn local(work: Work) -> Result<Local, Fail> {
         if led_segments.is_empty() {
             continue;
         }
-        let _lease = work.handle.lease(led_segments.clone()).await?;
-        let files: BTreeMap<SegmentId, ParquetInfo> = work
-            .handle
-            .parquet_files(stream.clone())
-            .await?
-            .into_iter()
-            .map(|info| (info.segment, info))
-            .collect();
+        let Some(listed) = files_by_stream.get(stream) else {
+            continue;
+        };
+        let files: BTreeMap<SegmentId, &ParquetInfo> =
+            listed.iter().map(|info| (info.segment, info)).collect();
         for segment in led_segments {
-            let Some(info) = files.get(segment).cloned() else {
-                uncovered.insert(*segment);
-                continue;
-            };
-            let Some(file) = info.path.to_str() else {
-                uncovered.insert(*segment);
-                continue;
-            };
-            let mut map = FieldMap::new();
-            for (column, path) in &info.fields {
-                if let Some(kind) = info
-                    .kinds
-                    .get(column)
-                    .and_then(|text| ColumnKind::parse(text))
-                {
-                    map.insert(path, column, kind);
+            match files.get(segment) {
+                Some(info) => covered
+                    .entry(*segment)
+                    .or_default()
+                    .push((stream.clone(), (*info).clone())),
+                None => {
+                    uncovered.insert(*segment);
                 }
             }
-            let segment_text = segment.to_string();
-            let id_text = id_bound.to_string();
-            let window = Window {
-                file,
-                stream,
-                segment: &segment_text,
-                since_ms: work.since_ms,
-                until_ms: work.until_ms,
-                as_of: &id_text,
-                filter: expr.as_ref(),
-            };
-            let mut segment_groups = BTreeMap::<String, Vec<Acc>>::new();
-            if !grouped {
-                segment_groups.insert("null".to_owned(), seeds(&main));
+        }
+    }
+    let expr = work.filter.as_ref().map(Filter::expr);
+    let mut segments = Vec::<SegmentAgg>::new();
+    let mut cost = 0u64;
+    let mut horizon: Option<MessageId> = None;
+    for (segment, entries) in &covered {
+        let Some((_, first)) = entries.first() else {
+            continue;
+        };
+        let Some(file) = first.path.to_str() else {
+            uncovered.insert(*segment);
+            continue;
+        };
+        let mut map = FieldMap::new();
+        for (column, path) in &first.fields {
+            if let Some(kind) = first
+                .kinds
+                .get(column)
+                .and_then(|text| ColumnKind::parse(text))
+            {
+                map.insert(path, column, kind);
             }
-            let mut segment_sketches = BTreeMap::<String, BTreeMap<String, Sketch>>::new();
-            let mut read = false;
-            if !main.is_empty() {
-                let plan = select(&main, work.group.as_ref(), &window, &map)
-                    .map_err(|error| Fail::bad(error.message(), error.next()))?;
+        }
+        let segment_text = segment.to_string();
+        let id_text = id_bound.to_string();
+        let names: Vec<&str> = entries.iter().map(|(stream, _)| stream.as_str()).collect();
+        let window = Window {
+            file,
+            streams: &names,
+            segment: &segment_text,
+            since_ms: work.since_ms,
+            until_ms: work.until_ms,
+            as_of: &id_text,
+            filter: expr.as_ref(),
+        };
+        let mut stream_groups = BTreeMap::<String, BTreeMap<String, Vec<Acc>>>::new();
+        let mut stream_sketches =
+            BTreeMap::<String, BTreeMap<String, BTreeMap<String, Sketch>>>::new();
+        for &stream in &names {
+            let mut groups = BTreeMap::<String, Vec<Acc>>::new();
+            if !grouped {
+                groups.insert("null".to_owned(), seeds(&main));
+            }
+            stream_groups.insert(stream.to_owned(), groups);
+            stream_sketches.insert(stream.to_owned(), BTreeMap::new());
+        }
+        let mut read = false;
+        if !main.is_empty() {
+            let (plan, stream_column) = select(&main, work.group.as_ref(), &window, &map)
+                .map_err(|error| Fail::bad(error.message(), error.next()))?;
+            if engine_slot.is_none() {
+                engine_slot = Some(engine(&dir)?);
+            }
+            let engine = engine_slot.as_ref().expect("the engine opened");
+            let rows = engine
+                .run(plan, Duration::from_millis(3500))
+                .await
+                .map_err(query_fail)?;
+            read = true;
+            let mut rows_by_stream = per_stream(rows, stream_column, &names);
+            for &stream in &names {
+                let rows = rows_by_stream.remove(stream).unwrap_or_default();
+                let groups = stream_groups
+                    .get_mut(stream)
+                    .expect("the stream groups exist");
+                merge(groups, &main, &skill, group_offset, rows)?;
+            }
+        }
+        if has_percentiles {
+            let query = values(&work.aggs, work.group.as_ref(), &window, &map)
+                .map_err(|error| Fail::bad(error.message(), error.next()))?;
+            if let Some((query, stream_column)) = query {
                 if engine_slot.is_none() {
                     engine_slot = Some(engine(&dir)?);
                 }
                 let engine = engine_slot.as_ref().expect("the engine opened");
                 let rows = engine
-                    .run(plan, Duration::from_millis(4000))
+                    .run(query.plan, Duration::from_millis(3500))
                     .await
                     .map_err(query_fail)?;
                 read = true;
-                merge(&mut segment_groups, &main, &skill, group_offset, rows)?;
-            }
-            if has_percentiles {
-                let query = values(&work.aggs, work.group.as_ref(), &window, &map)
-                    .map_err(|error| Fail::bad(error.message(), error.next()))?;
-                if let Some(query) = query {
-                    if engine_slot.is_none() {
-                        engine_slot = Some(engine(&dir)?);
-                    }
-                    let engine = engine_slot.as_ref().expect("the engine opened");
-                    let rows = engine
-                        .run(query.plan, Duration::from_millis(4000))
-                        .await
-                        .map_err(query_fail)?;
-                    read = true;
-                    fold(&mut segment_sketches, &query.fields, group_offset, rows)?;
+                let mut rows_by_stream = per_stream(rows, stream_column, &names);
+                for &stream in &names {
+                    let rows = rows_by_stream.remove(stream).unwrap_or_default();
+                    let sketches = stream_sketches
+                        .get_mut(stream)
+                        .expect("the stream sketches exist");
+                    fold(sketches, &query.fields, group_offset, rows)?;
                 }
             }
-            if !read {
-                continue;
-            }
-            cost += info.bytes;
+        }
+        if !read {
+            continue;
+        }
+        cost += first.bytes;
+        for (stream, info) in entries {
             let mut segment_as_of = None;
             if let Some(max_id) = info.max_id {
                 let capped = max_id.min(id_bound);
                 segment_as_of = Some(capped.to_string());
                 horizon = Some(horizon.map_or(capped, |current| current.max(capped)));
             }
-            for key in segment_sketches.keys() {
-                segment_groups
-                    .entry(key.clone())
-                    .or_insert_with(|| seeds(&main));
+            let groups = stream_groups
+                .get_mut(stream)
+                .expect("the stream groups exist");
+            let sketches = stream_sketches
+                .get_mut(stream)
+                .expect("the stream sketches exist");
+            for key in sketches.keys() {
+                groups.entry(key.clone()).or_insert_with(|| seeds(&main));
             }
             let segment_agg = segment_reply(
-                segment_text,
+                segment_text.clone(),
                 stream.clone(),
                 &work.aggs,
-                &segment_groups,
-                &segment_sketches,
+                groups,
+                sketches,
                 segment_as_of,
             )?;
             segments.push(segment_agg);
@@ -388,6 +430,7 @@ pub(crate) fn answer(
     local: Local,
     peers: Vec<PeerAgg>,
     failed_peers: usize,
+    stale: usize,
     work: &Work,
     granted: &dyn Fn(&str) -> bool,
 ) -> Result<Reply, Fail> {
@@ -448,6 +491,7 @@ pub(crate) fn answer(
     let mut partial = Vec::new();
     for (reason, count) in [
         ("peer", failed_peers),
+        ("stale", stale),
         ("duplicate", duplicate),
         ("held", held.difference(&answered).count()),
         ("uncovered", uncovered),
@@ -473,7 +517,11 @@ pub(crate) fn answer(
     Ok(Reply {
         stream,
         aggregate: true,
-        as_of: work.as_of.or(horizon).map(|id| id.to_string()),
+        as_of: if stale > 0 {
+            None
+        } else {
+            work.as_of.or(horizon).map(|id| id.to_string())
+        },
         cost,
         partial,
         buckets,
@@ -573,6 +621,18 @@ fn engine(dir: &Path) -> Result<Arc<Engine>, Fail> {
 }
 
 #[cfg(feature = "duckdb")]
+fn bounded(text: &str) -> String {
+    if text.len() <= 256 {
+        return text.to_owned();
+    }
+    let mut end = 256;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &text[..end])
+}
+
+#[cfg(feature = "duckdb")]
 fn query_fail(error: QueryError) -> Fail {
     match error {
         QueryError::Busy | QueryError::Timeout => Fail::new(
@@ -581,7 +641,10 @@ fn query_fail(error: QueryError) -> Fail {
             "retry later, or narrow the range with since, until and asOf",
         ),
         other => {
-            tracing::error!("the aggregate query failed: {other:?}");
+            tracing::warn!(
+                "the aggregate query failed: {}",
+                bounded(&format!("{other:?}"))
+            );
             Fail::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "the aggregate query failed",
@@ -703,6 +766,27 @@ fn fold(
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "duckdb")]
+fn per_stream(
+    rows: Vec<Vec<Out>>,
+    column: usize,
+    streams: &[&str],
+) -> BTreeMap<String, Vec<Vec<Out>>> {
+    let wanted: BTreeSet<&str> = streams.iter().copied().collect();
+    let mut split = BTreeMap::<String, Vec<Vec<Out>>>::new();
+    for row in rows {
+        let stream = match row.get(column) {
+            Some(Out::Text(stream)) => stream.to_owned(),
+            _ => continue,
+        };
+        if !wanted.contains(stream.as_str()) {
+            continue;
+        }
+        split.entry(stream).or_default().push(row);
+    }
+    split
 }
 
 #[cfg(feature = "duckdb")]
@@ -1161,7 +1245,7 @@ mod tests {
             Some(OLDER),
         );
         let reply =
-            answered(answer(local, vec![peer], 0, &work, &|_: &str| true).expect("an answer"))
+            answered(answer(local, vec![peer], 0, 0, &work, &|_: &str| true).expect("an answer"))
                 .await;
         let values = &reply["buckets"][0]["values"];
         assert_eq!(values["count"], json!(5));
@@ -1188,7 +1272,7 @@ mod tests {
             Some(OLDER),
         );
         let reply =
-            answered(answer(local, vec![peer], 0, &work, &|_: &str| true).expect("an answer"))
+            answered(answer(local, vec![peer], 0, 0, &work, &|_: &str| true).expect("an answer"))
                 .await;
         let values = &reply["buckets"][0]["values"];
         assert_eq!(values["count"], json!(2));
@@ -1208,7 +1292,7 @@ mod tests {
             Some(NEWER),
         );
         let reply =
-            answered(answer(local, vec![peer], 0, &work, &|_: &str| true).expect("an answer"))
+            answered(answer(local, vec![peer], 0, 0, &work, &|_: &str| true).expect("an answer"))
                 .await;
         assert_eq!(reply["buckets"][0]["values"]["count"], json!(2));
         assert_eq!(reason(&reply), Vec::new());
@@ -1226,7 +1310,7 @@ mod tests {
             Some(NEWER),
         );
         let reply =
-            answered(answer(local, Vec::new(), 0, &work, &|_: &str| true).expect("an answer"))
+            answered(answer(local, Vec::new(), 0, 0, &work, &|_: &str| true).expect("an answer"))
                 .await;
         let values = &reply["buckets"][0]["values"];
         assert_eq!(values["count"], json!(5));
@@ -1246,7 +1330,7 @@ mod tests {
             Some(NEWER),
         );
         let reply =
-            answered(answer(local, Vec::new(), 0, &work, &|_: &str| true).expect("an answer"))
+            answered(answer(local, Vec::new(), 0, 0, &work, &|_: &str| true).expect("an answer"))
                 .await;
         assert_eq!(reply["asOf"], json!(NEWER));
         assert_eq!(reason(&reply), Vec::new());
@@ -1261,7 +1345,7 @@ mod tests {
         let mut peer = peer(Vec::new(), 0, None);
         peer.held = vec!["b".to_owned(), "c".to_owned()];
         let reply =
-            answered(answer(local, vec![peer], 0, &work, &|_: &str| true).expect("an answer"))
+            answered(answer(local, vec![peer], 0, 0, &work, &|_: &str| true).expect("an answer"))
                 .await;
         assert_eq!(reason(&reply), vec![("held".to_owned(), 3)]);
     }
@@ -1290,7 +1374,7 @@ mod tests {
             Some(OLDER),
         );
         let reply = answered(
-            answer(local, vec![peer], 0, &work, &|name: &str| name == "s").expect("an answer"),
+            answer(local, vec![peer], 0, 0, &work, &|name: &str| name == "s").expect("an answer"),
         )
         .await;
         let values = &reply["buckets"][0]["values"];
@@ -1345,6 +1429,7 @@ mod tests {
                 one(Vec::new(), 0, None),
                 Vec::new(),
                 1,
+                0,
                 &work,
                 &|_: &str| true,
             )
@@ -1352,6 +1437,27 @@ mod tests {
         )
         .await;
         assert_eq!(reason(&reply), vec![("peer".to_owned(), 1)]);
+    }
+
+    #[tokio::test]
+    async fn a_stale_local_run_answers_the_first_round_buckets() {
+        let (_dir, work) = work("s", &["s"]).await;
+        let local = one(
+            vec![segment("a", "s", 2, 5, 3, 7, 5, 2, Some(NEWER))],
+            10,
+            Some(NEWER),
+        );
+        let kept = peer(
+            vec![segment("b", "s", 3, 20, 1, 9, 20, 3, Some(OLDER))],
+            20,
+            Some(OLDER),
+        );
+        let reply =
+            answered(answer(local, vec![kept], 0, 1, &work, &|_: &str| true).expect("an answer"))
+                .await;
+        assert_eq!(reply["asOf"], Value::Null);
+        assert_eq!(reply["buckets"][0]["values"]["count"], json!(5));
+        assert_eq!(reason(&reply), vec![("stale".to_owned(), 1)], "{reply}");
     }
 
     #[tokio::test]
@@ -1414,6 +1520,7 @@ mod tests {
                 one(Vec::new(), 0, None),
                 vec![peer],
                 0,
+                0,
                 &work,
                 &|_: &str| true,
             )
@@ -1435,7 +1542,7 @@ mod tests {
             Some(NEWER),
         );
         let reply =
-            answered(answer(local, Vec::new(), 0, &work, &|_: &str| true).expect("an answer"))
+            answered(answer(local, Vec::new(), 0, 0, &work, &|_: &str| true).expect("an answer"))
                 .await;
         let values = &reply["buckets"][0]["values"];
         assert_eq!(values["count"], json!(2));
@@ -1481,7 +1588,7 @@ mod tests {
         let local = one(vec![build("a", 2, NEWER)], 10, Some(NEWER));
         let peer = peer(vec![build("b", 3, OLDER)], 20, Some(OLDER));
         let reply =
-            answered(answer(local, vec![peer], 0, &work, &|_: &str| true).expect("an answer"))
+            answered(answer(local, vec![peer], 0, 0, &work, &|_: &str| true).expect("an answer"))
                 .await;
         let values = &reply["buckets"][0]["values"];
         assert!(values["sum(value.amount)"].is_string(), "{values}");
@@ -1496,6 +1603,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_file_with_two_streams_splits_their_totals() {
+        let (_dir, work) = work("s", &["s", "t"]).await;
+        let rows = vec![
+            vec![
+                Out::Int(2),
+                Out::Int(5),
+                Out::Int(3),
+                Out::Int(7),
+                Out::Int(5),
+                Out::Int(2),
+                Out::Text("s".to_owned()),
+            ],
+            vec![
+                Out::Int(3),
+                Out::Int(20),
+                Out::Int(1),
+                Out::Int(9),
+                Out::Int(20),
+                Out::Int(3),
+                Out::Text("t".to_owned()),
+            ],
+        ];
+        let names = ["s", "t"];
+        let mut split = per_stream(rows, 6, &names);
+        let main: Vec<Agg> = work.aggs.clone();
+        let slots = layout(&main, false);
+        let skill = skills(&slots, 0);
+        let mut totals = BTreeMap::new();
+        for stream in names {
+            let mut groups = BTreeMap::new();
+            groups.insert("null".to_owned(), seeds(&main));
+            merge(
+                &mut groups,
+                &main,
+                &skill,
+                0,
+                split.remove(stream).unwrap_or_default(),
+            )
+            .expect("a merge");
+            let accs = groups.get("null").expect("the group");
+            totals.insert(stream, bucket_values(&main, accs, "null", &BTreeMap::new()));
+        }
+        assert_eq!(totals["s"]["count"], json!(2));
+        assert_eq!(totals["s"]["sum(value.amount)"], json!(5));
+        assert_eq!(totals["s"]["min(value.amount)"], json!(3));
+        assert_eq!(totals["t"]["count"], json!(3));
+        assert_eq!(totals["t"]["sum(value.amount)"], json!(20));
+        assert_eq!(totals["t"]["max(value.amount)"], json!(9));
+    }
+
+    #[tokio::test]
     async fn a_percentile_merges_across_segments() {
         let (_dir, mut work) = work("s", &["s"]).await;
         work.aggs = parse_aggs("percentile(value.n, 50)").expect("a percentile");
@@ -1504,7 +1662,7 @@ mod tests {
         let local = one(vec![sketch_segment("a", &first, NEWER)], 10, Some(NEWER));
         let peer = peer(vec![sketch_segment("b", &second, OLDER)], 20, Some(OLDER));
         let reply =
-            answered(answer(local, vec![peer], 0, &work, &|_: &str| true).expect("an answer"))
+            answered(answer(local, vec![peer], 0, 0, &work, &|_: &str| true).expect("an answer"))
                 .await;
         let mut single = Sketch::new();
         for value in first.iter().chain(second.iter()) {
@@ -1518,6 +1676,28 @@ mod tests {
             (found - expected).abs() <= expected.abs() * 0.01,
             "found {found}, expected {expected}"
         );
+    }
+
+    #[test]
+    fn a_long_debug_text_is_bounded() {
+        let out = bounded(&"x".repeat(4_000));
+        assert!(out.len() <= 259, "{}", out.len());
+        assert!(out.ends_with("..."), "{out}");
+    }
+
+    #[test]
+    fn a_short_text_is_unchanged() {
+        let text = "the query engine is busy";
+        assert_eq!(bounded(text), text);
+    }
+
+    #[test]
+    fn a_multi_byte_cut_stays_valid() {
+        let out = bounded(&format!("a{}", "é".repeat(200)));
+        assert!(out.len() <= 259, "{}", out.len());
+        let kept = out.strip_suffix("...").expect("an ellipsis");
+        assert!(kept.len() <= 256, "{}", kept.len());
+        assert!(kept.chars().all(|c| c == 'a' || c == 'é'), "{kept}");
     }
 
     #[tokio::test]

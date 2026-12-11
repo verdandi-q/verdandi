@@ -2,6 +2,17 @@
 
 All three platforms need a cluster key. Run `verdandi keygen` to make one. Store the key as a secret. No template has a default key.
 
+## Admin token
+
+The `/n/` routes and `/s/_vd.status` take a derived admin token, not the cluster key. `verdandi keygen`
+prints the token once, beside the key, when it makes the key. Derive it again from a stored key with:
+
+    verdandictl admin-token --key-file /path/to/key
+
+`--key <key>` and the `VERDANDI_CLUSTER_KEY` environment variable work too; give exactly one. Store the
+token where the operators of those routes can read it, separate from the data path. Send it as
+`Authorization: Bearer <token>`. An empty key exits 2.
+
 ## Image
 
 Build the image from the repository root:

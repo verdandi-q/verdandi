@@ -16,6 +16,7 @@ use verdandi_core::answers;
 use verdandi_core::auth::{self, Grant, Pattern, Permission, Principal, Role, TokenRecord, User};
 use verdandi_core::lease::SettleError;
 
+use crate::answers::hidden_answer;
 use crate::error::{ErrorBody, Fail};
 use crate::hello::Cluster;
 use crate::root::wants_guide;
@@ -121,6 +122,8 @@ enum Need {
     Token,
     Admin,
     On(Permission, String),
+    Group(Permission, String),
+    Answer(Option<String>),
     Take { stream: String },
     AnyOf(Permission),
     Receipt,
@@ -191,9 +194,9 @@ fn need(method: &Method, path: &str, group: Option<&str>) -> Option<Need> {
     }
     if let Some(name) = path.strip_prefix("/g/") {
         return match *method {
-            Method::GET | Method::HEAD => Some(Need::On(Permission::Read, name.to_owned())),
-            Method::PUT | Method::PATCH => Some(Need::On(Permission::Manage, name.to_owned())),
-            Method::DELETE => Some(Need::On(Permission::Destroy, name.to_owned())),
+            Method::GET | Method::HEAD => Some(Need::Group(Permission::Read, name.to_owned())),
+            Method::PUT | Method::PATCH => Some(Need::Group(Permission::Manage, name.to_owned())),
+            Method::DELETE => Some(Need::Group(Permission::Destroy, name.to_owned())),
             _ => None,
         };
     }
@@ -201,12 +204,9 @@ fn need(method: &Method, path: &str, group: Option<&str>) -> Option<Need> {
         return matches!(*method, Method::POST | Method::DELETE).then_some(Need::Receipt);
     }
     if let Some(handle) = path.strip_prefix("/a/") {
-        return get.then_some(match answers::decode(handle) {
-            Some((stream, _)) => Need::On(Permission::Read, stream),
-            None => Need::Take {
-                stream: handle.to_owned(),
-            },
-        });
+        return get.then_some(Need::Answer(
+            answers::decode(handle).map(|(stream, _)| stream),
+        ));
     }
     None
 }
@@ -279,6 +279,23 @@ fn check(principal: &Principal, need: &Need) -> Result<(), Fail> {
                 Ok(())
             } else {
                 Err(hidden_or_denied(*permission, name))
+            }
+        }
+        Need::Group(permission, name) => {
+            if principal.allowed(*permission, name) {
+                Ok(())
+            } else {
+                Err(hidden_group())
+            }
+        }
+        Need::Answer(stream) => {
+            if stream
+                .as_deref()
+                .is_some_and(|name| principal.allowed(Permission::Read, name))
+            {
+                Ok(())
+            } else {
+                Err(hidden_answer())
             }
         }
         Need::Take { stream } => {
@@ -363,7 +380,7 @@ pub(crate) fn hidden_stream(stream: &str) -> Fail {
     )
 }
 
-fn hidden_group() -> Fail {
+pub(crate) fn hidden_group() -> Fail {
     verdandi_store::engine::Error::NoGroup.into()
 }
 

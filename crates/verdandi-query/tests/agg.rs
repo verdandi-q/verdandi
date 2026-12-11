@@ -7,7 +7,7 @@ use verdandi_query::agg::{
 fn window<'a>(filter: Option<&'a Expr>) -> Window<'a> {
     Window {
         file: "pq-1.parquet",
-        stream: "str-1",
+        streams: &["str-1"],
         segment: "seg-1",
         since_ms: 10,
         until_ms: 20,
@@ -192,15 +192,13 @@ fn a_typed_map_binds_the_envelope_and_the_filter_literals() {
     let filter = Filter::parse("value.amount > 5 and value.x_drop = 1").unwrap();
     let expr = filter.expr();
     let aggs = parse_aggs("count, sum(value.amount)").unwrap();
-    let plan = select(&aggs, None, &window(Some(&expr)), &map()).unwrap();
+    let (plan, _) = select(&aggs, None, &window(Some(&expr)), &map()).unwrap();
 
     assert!(plan.sql.starts_with("SELECT count(*), sum(v_0)"));
     assert!(plan.sql.contains("FROM read_parquet('pq-1.parquet')"));
-    assert!(
-        plan.sql.contains(
-            "WHERE stream = ? AND segment = ? AND \"at\" >= ? AND \"at\" <= ? AND id <= ?"
-        )
-    );
+    assert!(plan.sql.contains(
+        "WHERE stream IN (?) AND segment = ? AND \"at\" >= ? AND \"at\" <= ? AND id <= ?"
+    ));
     assert!(plan.sql.contains("v_0 > ?"));
     assert!(!plan.sql.contains("x_drop"));
     assert_eq!(
@@ -226,9 +224,9 @@ fn a_typed_map_binds_the_envelope_and_the_filter_literals() {
 #[test]
 fn a_select_binds_the_stream_first() {
     let aggs = parse_aggs("count").unwrap();
-    let plan = select(&aggs, None, &window(None), &map()).unwrap();
+    let (plan, _) = select(&aggs, None, &window(None), &map()).unwrap();
 
-    assert!(plan.sql.contains("WHERE stream = ? AND segment = ?"));
+    assert!(plan.sql.contains("WHERE stream IN (?) AND segment = ?"));
     assert_eq!(plan.params[0], Param::Text("str-1".to_owned()));
     assert_eq!(plan.params[1], Param::Text("seg-1".to_owned()));
 }
@@ -238,7 +236,7 @@ fn an_untyped_path_uses_a_bound_json_path() {
     let aggs =
         parse_aggs("sum(value.amount), count(value.amount), min(value.name), max(value.name)")
             .unwrap();
-    let plan = select(&aggs, None, &window(None), &FieldMap::default()).unwrap();
+    let (plan, _) = select(&aggs, None, &window(None), &FieldMap::default()).unwrap();
 
     assert!(
         plan.sql
@@ -271,7 +269,7 @@ fn an_untyped_path_uses_a_bound_json_path() {
 #[test]
 fn a_header_path_uses_the_headers_object() {
     let aggs = parse_aggs("count(header.X-Locale)").unwrap();
-    let plan = select(&aggs, None, &window(None), &FieldMap::default()).unwrap();
+    let (plan, _) = select(&aggs, None, &window(None), &FieldMap::default()).unwrap();
     assert!(plan.sql.contains("count(json_extract_string(headers, ?))"));
     assert_eq!(plan.params[0], Param::Text("$.x-locale".to_owned()));
 }
@@ -279,7 +277,7 @@ fn a_header_path_uses_the_headers_object() {
 #[test]
 fn a_numeric_aggregate_on_an_untyped_header_casts() {
     let aggs = parse_aggs("sum(header.amount)").unwrap();
-    let plan = select(&aggs, None, &window(None), &FieldMap::default()).unwrap();
+    let (plan, _) = select(&aggs, None, &window(None), &FieldMap::default()).unwrap();
     assert!(
         plan.sql
             .contains("sum(try_cast(json_extract_string(headers, ?) AS DOUBLE))"),
@@ -304,7 +302,7 @@ fn a_type_mismatch_emits_false() {
         let filter = Filter::parse(text).unwrap();
         let expr = filter.expr();
         let aggs = parse_aggs("count").unwrap();
-        let plan = select(&aggs, None, &window(Some(&expr)), &map()).unwrap();
+        let (plan, _) = select(&aggs, None, &window(Some(&expr)), &map()).unwrap();
         assert!(plan.sql.contains("FALSE"), "{text}");
         assert_eq!(plan.params.len(), 5, "{text}");
     }
@@ -313,7 +311,7 @@ fn a_type_mismatch_emits_false() {
 #[test]
 fn min_and_max_use_a_typed_text_column() {
     let aggs = parse_aggs("min(value.name), max(value.name)").unwrap();
-    let plan = select(&aggs, None, &window(None), &map()).unwrap();
+    let (plan, _) = select(&aggs, None, &window(None), &map()).unwrap();
     assert!(plan.sql.contains("min(v_1)"));
     assert!(plan.sql.contains("max(v_1)"));
 }
@@ -321,12 +319,12 @@ fn min_and_max_use_a_typed_text_column() {
 #[test]
 fn a_numeric_aggregate_on_a_text_column_becomes_null() {
     let aggs = parse_aggs("sum(value.name)").unwrap();
-    let plan = select(&aggs, None, &window(None), &map()).unwrap();
+    let (plan, _) = select(&aggs, None, &window(None), &map()).unwrap();
     assert!(plan.sql.contains("sum(try_cast(v_1 AS DOUBLE))"));
     assert!(!plan.sql.contains("sum(v_1)"));
 
     let aggs = parse_aggs("sum(value.ok)").unwrap();
-    let plan = select(&aggs, None, &window(None), &map()).unwrap();
+    let (plan, _) = select(&aggs, None, &window(None), &map()).unwrap();
     assert!(plan.sql.contains("sum(try_cast(v_2 AS DOUBLE))"));
 }
 
@@ -336,7 +334,7 @@ fn where_keeps_boolean_shape_and_escapes_like() {
         Filter::parse("value.amount > 5 and not (value.name ~ 'x_y%' or value.ok = true)").unwrap();
     let expr = filter.expr();
     let aggs = parse_aggs("count").unwrap();
-    let plan = select(&aggs, None, &window(Some(&expr)), &map()).unwrap();
+    let (plan, _) = select(&aggs, None, &window(Some(&expr)), &map()).unwrap();
 
     assert!(plan.sql.contains(" AND "));
     assert!(plan.sql.contains(" OR "));
@@ -350,19 +348,125 @@ fn where_keeps_boolean_shape_and_escapes_like() {
 fn a_group_adds_the_alias_and_the_group_by() {
     let group = parse_group("value.name").unwrap();
     let aggs = parse_aggs("count, sum(value.amount)").unwrap();
-    let plan = select(&aggs, Some(&group), &window(None), &map()).unwrap();
+    let (plan, _) = select(&aggs, Some(&group), &window(None), &map()).unwrap();
     assert!(plan.sql.starts_with("SELECT v_1 AS g, count(*), sum(v_0)"));
-    assert!(plan.sql.ends_with("GROUP BY g"));
+    assert!(plan.sql.ends_with("GROUP BY g, stream"));
 
-    let plain = select(&aggs, None, &window(None), &map()).unwrap();
-    assert!(!plain.sql.contains("GROUP BY"));
+    let (plain, _) = select(&aggs, None, &window(None), &map()).unwrap();
+    assert!(plain.sql.ends_with("GROUP BY stream"));
+}
+
+#[test]
+fn two_streams_share_one_plan_and_keep_the_group_by() {
+    let streams = ["str-1", "str-2"];
+    let win = Window {
+        streams: &streams,
+        ..window(None)
+    };
+    let group = parse_group("value.name").unwrap();
+    let aggs = parse_aggs("count, sum(value.amount)").unwrap();
+    let (plan, stream_column) = select(&aggs, Some(&group), &win, &map()).unwrap();
+
+    assert!(
+        plan.sql
+            .starts_with("SELECT v_1 AS g, count(*), sum(v_0), stream")
+    );
+    assert!(plan.sql.contains(
+        "WHERE stream IN (?, ?) AND segment = ? AND \"at\" >= ? AND \"at\" <= ? AND id <= ?"
+    ));
+    assert!(plan.sql.ends_with("GROUP BY g, stream"));
+    assert_eq!(stream_column, 3);
+    assert_eq!(
+        plan.params[..3].to_vec(),
+        vec![
+            Param::Text("str-1".to_owned()),
+            Param::Text("str-2".to_owned()),
+            Param::Text("seg-1".to_owned()),
+        ]
+    );
+    assert_eq!(
+        plan.params[3..].to_vec(),
+        vec![
+            Param::Int(10),
+            Param::Int(20),
+            Param::Text("id-9".to_owned()),
+        ]
+    );
+
+    let percentiles = parse_aggs("percentile(value.amount, 50)").unwrap();
+    let (query, value_column) = values(&percentiles, Some(&group), &win, &map())
+        .unwrap()
+        .expect("a values query");
+    assert!(query.plan.sql.starts_with("SELECT v_1 AS g, v_0, stream"));
+    assert!(
+        query
+            .plan
+            .sql
+            .contains("WHERE stream IN (?, ?) AND segment = ?")
+    );
+    assert!(
+        query
+            .plan
+            .sql
+            .ends_with(" QUALIFY row_number() OVER (PARTITION BY stream) <= 1000000")
+    );
+    assert_eq!(value_column, 2);
+    assert_eq!(
+        query.plan.params[..3].to_vec(),
+        vec![
+            Param::Text("str-1".to_owned()),
+            Param::Text("str-2".to_owned()),
+            Param::Text("seg-1".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn a_percentile_query_caps_rows_per_stream() {
+    let streams = ["str-1", "str-2"];
+    let win = Window {
+        streams: &streams,
+        ..window(None)
+    };
+    let aggs = parse_aggs("percentile(value.amount, 50)").unwrap();
+    let (query, _) = values(&aggs, None, &win, &map())
+        .unwrap()
+        .expect("a values query");
+
+    assert!(
+        query
+            .plan
+            .sql
+            .contains("QUALIFY row_number() OVER (PARTITION BY stream) <= 1000000")
+    );
+    assert!(!query.plan.sql.contains("LIMIT 1000000"));
+}
+
+#[test]
+fn an_empty_stream_list_is_refused_before_sql() {
+    let streams: [&str; 0] = [];
+    let win = Window {
+        streams: &streams,
+        ..window(None)
+    };
+    let aggs = parse_aggs("count").unwrap();
+    assert!(matches!(
+        select(&aggs, None, &win, &map()),
+        Err(AggError::NoStreams)
+    ));
+
+    let aggs = parse_aggs("percentile(value.amount, 50)").unwrap();
+    assert!(matches!(
+        values(&aggs, None, &win, &map()),
+        Err(AggError::NoStreams)
+    ));
 }
 
 #[test]
 fn an_untyped_group_uses_a_bound_json_path() {
     let group = parse_group("header.X").unwrap();
     let aggs = parse_aggs("count").unwrap();
-    let plan = select(&aggs, Some(&group), &window(None), &FieldMap::default()).unwrap();
+    let (plan, _) = select(&aggs, Some(&group), &window(None), &FieldMap::default()).unwrap();
     assert!(plan.sql.contains("json_extract_string(headers, ?) AS g"));
     assert_eq!(plan.params[0], Param::Text("$.x".to_owned()));
 }
@@ -389,7 +493,7 @@ fn the_file_path_is_quoted() {
         file: "a'b.parquet",
         ..window(None)
     };
-    let plan = select(
+    let (plan, _) = select(
         &parse_aggs("count").unwrap(),
         None,
         &win,
@@ -402,11 +506,11 @@ fn the_file_path_is_quoted() {
 #[test]
 fn percentile_binds_a_fraction() {
     let aggs = parse_aggs("percentile(value.amount, 99)").unwrap();
-    let plan = select(&aggs, None, &window(None), &map()).unwrap();
+    let (plan, _) = select(&aggs, None, &window(None), &map()).unwrap();
     assert_eq!(plan.params[0], Param::Float(0.99));
     assert!(plan.sql.contains("quantile_cont(v_0, ?)"));
 
-    let untyped = select(&aggs, None, &window(None), &FieldMap::default()).unwrap();
+    let (untyped, _) = select(&aggs, None, &window(None), &FieldMap::default()).unwrap();
     assert_eq!(untyped.params[0], Param::Text("$.amount".to_owned()));
     assert_eq!(untyped.params[1], Param::Float(0.99));
 }
@@ -418,7 +522,7 @@ fn values_selects_one_column_per_distinct_field() {
     )
     .unwrap();
     let group = parse_group("value.ok").unwrap();
-    let query = values(&aggs, Some(&group), &window(None), &map())
+    let (query, _) = values(&aggs, Some(&group), &window(None), &map())
         .unwrap()
         .expect("a values query");
 
@@ -432,7 +536,12 @@ fn values_selects_one_column_per_distinct_field() {
             .sql
             .starts_with("SELECT v_2 AS g, v_0, try_cast(v_1 AS DOUBLE)")
     );
-    assert!(query.plan.sql.ends_with(" LIMIT 1000000"));
+    assert!(
+        query
+            .plan
+            .sql
+            .ends_with(" QUALIFY row_number() OVER (PARTITION BY stream) <= 1000000")
+    );
     assert_eq!(query.plan.sql.matches("v_0").count(), 1);
 
     let plain = values(
@@ -618,13 +727,13 @@ fn typed_bool_compares_only_equality() {
     let filter = Filter::parse("value.ok = true").unwrap();
     let expr = filter.expr();
     let aggs = parse_aggs("count").unwrap();
-    let plan = select(&aggs, None, &window(Some(&expr)), &map()).unwrap();
+    let (plan, _) = select(&aggs, None, &window(Some(&expr)), &map()).unwrap();
     assert!(plan.sql.contains("v_2 = ?"));
     assert!(plan.params.contains(&Param::Bool(true)));
 
     let filter = Filter::parse("value.ok < true").unwrap();
     let expr = filter.expr();
-    let plan = select(&aggs, None, &window(Some(&expr)), &map()).unwrap();
+    let (plan, _) = select(&aggs, None, &window(Some(&expr)), &map()).unwrap();
     assert!(plan.sql.contains("FALSE"));
 }
 
@@ -634,7 +743,7 @@ fn null_uses_is_null() {
         Filter::parse("value.name = null and value.name != null and value.name < null").unwrap();
     let expr = filter.expr();
     let aggs = parse_aggs("count").unwrap();
-    let plan = select(&aggs, None, &window(Some(&expr)), &map()).unwrap();
+    let (plan, _) = select(&aggs, None, &window(Some(&expr)), &map()).unwrap();
     assert!(plan.sql.contains("v_1 IS NULL"));
     assert!(plan.sql.contains("v_1 IS NOT NULL"));
     assert!(plan.sql.contains("FALSE"));
@@ -759,7 +868,7 @@ fn an_average_selects_sum_and_count() {
     let mut map = FieldMap::new();
     map.insert("value.n", "v_0", ColumnKind::Int);
     let aggs = parse_aggs("avg(value.n)").unwrap();
-    let plan = select(&aggs, None, &window(None), &map).unwrap();
+    let (plan, _) = select(&aggs, None, &window(None), &map).unwrap();
 
     assert!(plan.sql.starts_with("SELECT sum(v_0), count(v_0)"));
     assert!(!plan.sql.contains("avg("));
@@ -780,7 +889,7 @@ fn an_average_on_a_text_column_casts_both() {
     let mut map = FieldMap::new();
     map.insert("value.name", "v_0", ColumnKind::Utf8);
     let aggs = parse_aggs("avg(value.name)").unwrap();
-    let plan = select(&aggs, None, &window(None), &map).unwrap();
+    let (plan, _) = select(&aggs, None, &window(None), &map).unwrap();
 
     assert!(
         plan.sql
@@ -799,6 +908,7 @@ fn every_error_has_a_message_and_a_next_step() {
         AggError::BadField("x".to_owned()),
         AggError::BadPercentile("0".to_owned()),
         AggError::ForbiddenField("id".to_owned()),
+        AggError::NoStreams,
     ];
     for error in errors {
         assert!(!error.message().is_empty());

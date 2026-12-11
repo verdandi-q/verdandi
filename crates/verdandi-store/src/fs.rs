@@ -33,6 +33,9 @@ pub trait Fs: Send + Sync + 'static {
     type File: FsFile;
     fn create(&self, path: &Path) -> io::Result<Self::File>;
     fn open(&self, path: &Path) -> io::Result<Self::File>;
+    fn exists(&self, path: &Path) -> bool {
+        self.open(path).is_ok()
+    }
     fn sync_dir(&self, dir: &Path) -> io::Result<()>;
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
     fn remove(&self, path: &Path) -> io::Result<()>;
@@ -129,6 +132,12 @@ impl Fs for RealFs {
     fn open(&self, path: &Path) -> io::Result<RealFile> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
         Ok(RealFile(file))
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        std::fs::File::open(path)
+            .and_then(|file| file.metadata())
+            .is_ok_and(|meta| meta.is_file())
     }
 
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {

@@ -366,7 +366,7 @@ impl Query {
             .as_ref()
             .is_none_or(|principal| principal.allowed(Permission::Read, &group))
         {
-            return Err(gql_error(crate::auth::hidden_stream(&group)));
+            return Err(gql_error(crate::auth::hidden_group()));
         }
         match groups::progress(&data.handle, group).await {
             Ok(progress) => Ok(Some(progress)),

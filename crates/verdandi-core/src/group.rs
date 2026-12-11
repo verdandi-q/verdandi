@@ -855,6 +855,13 @@ impl Core {
             mem.holds
                 .retain(|at, hold| *hold != Hold::DeadDue || self.state.live_at(*at).is_some());
             for (at, hold) in &mut mem.holds {
+                if !self
+                    .led
+                    .as_ref()
+                    .is_none_or(|set| set.contains(&at.segment))
+                {
+                    continue;
+                }
                 if *hold != Hold::DeadDue {
                     continue;
                 }
@@ -1059,6 +1066,25 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn fail_to(core: &mut Core, failures: u32, mut now: u64) -> u64 {
+        for _ in 0..failures {
+            let receipt = 100 + u128::from(now);
+            let handed = take(core, "g", "s", 1, receipt, now);
+            let settle = Settle {
+                nack: vec![Nack {
+                    id: handed[0].id,
+                    delay_ms: Some(0),
+                    error: None,
+                }],
+                ..Settle::default()
+            };
+            let actions = core.settle(Receipt(receipt), &settle, now).unwrap();
+            sync(core, actions, now);
+            now += 1;
+        }
+        now
     }
 
     #[test]
@@ -2350,5 +2376,36 @@ mod tests {
                 }),
             ]
         );
+    }
+
+    #[test]
+    fn only_the_segment_leader_releases_a_dead_due_hold() {
+        let at = addr(1, 0);
+        let mut leader = Core::new(INC);
+        let mut follower = Core::new(INC);
+        for core in [&mut leader, &mut follower] {
+            publish(core, "s", at, 1, 1);
+        }
+        let now = fail_to(&mut leader, MAX_FAILURES, 0);
+        assert_eq!(fail_to(&mut follower, MAX_FAILURES, 0), now);
+        leader.set_led([at.segment].into_iter().collect());
+        follower.set_led(BTreeSet::new());
+        let follower_actions = follower.tick(now);
+        assert!(
+            follower_actions
+                .iter()
+                .all(|a| !matches!(a, Action::Dead(_))),
+            "a follower released a dead copy: {follower_actions:?}"
+        );
+        let leader_actions = leader.tick(now);
+        let dead: Vec<&DeadCopy> = leader_actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Dead(dead) => Some(dead),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dead.len(), 1, "{leader_actions:?}");
+        assert_eq!(dead[0].address, at);
     }
 }

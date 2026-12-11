@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -90,19 +90,6 @@ pub async fn run(handle: Handle, own: IpAddr, share: Arc<dyn Share>) {
 }
 
 async fn worker(handle: Handle, group: String, target: Push, own: IpAddr, share: Arc<dyn Share>) {
-    let client = loop {
-        match reqwest::Client::builder()
-            .timeout(POST_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-        {
-            Ok(client) => break client,
-            Err(error) => {
-                tracing::warn!(%group, %error, "the push client did not start");
-                tokio::time::sleep(REFUSED_PAUSE).await;
-            }
-        }
-    };
     let take = Take {
         group: group.clone(),
         selector: "*".to_owned(),
@@ -122,15 +109,18 @@ async fn worker(handle: Handle, group: String, target: Push, own: IpAddr, share:
             .cluster(&target.url)
             .map_or(usize::MAX, |value| value as usize);
         while in_flight.len() < concurrency.min(cap) {
-            if let Some(reason) = blocked(&target, own).await {
-                count_blocked(&mut failures, &*share, &group, &target);
-                if warned.is_none_or(|at| at.elapsed() >= WARN_EVERY) {
-                    tracing::warn!(url = %target.url, %own, reason, "push delivery is blocked");
-                    warned = Some(Instant::now());
+            let client = match pin(&target.url, own).await {
+                Ok(client) => client,
+                Err(reason) => {
+                    count_blocked(&mut failures, &*share, &group, &target);
+                    if warned.is_none_or(|at| at.elapsed() >= WARN_EVERY) {
+                        tracing::warn!(url = %target.url, %own, reason, "push delivery is blocked");
+                        warned = Some(Instant::now());
+                    }
+                    tokio::time::sleep(REFUSED_PAUSE).await;
+                    break;
                 }
-                tokio::time::sleep(REFUSED_PAUSE).await;
-                break;
-            }
+            };
             match handle.take(take.clone()).await {
                 Ok(Taken::Leased {
                     receipt, messages, ..
@@ -163,7 +153,7 @@ async fn worker(handle: Handle, group: String, target: Push, own: IpAddr, share:
                         read.into_iter().map(|(_, raw)| raw).collect();
                     in_flight.spawn(deliver(
                         handle.clone(),
-                        client.clone(),
+                        client,
                         group.clone(),
                         target.clone(),
                         receipt,
@@ -232,17 +222,30 @@ fn count_blocked(failures: &mut usize, share: &dyn Share, group: &str, target: &
     share.failed(group, &target.url, *failures);
 }
 
-async fn blocked(target: &Push, own: IpAddr) -> Option<&'static str> {
-    let Some((host, port)) = push_host(&target.url) else {
-        return Some("the push target has no http or https host");
+async fn pin(url: &str, own: IpAddr) -> Result<reqwest::Client, &'static str> {
+    let Some((host, port)) = push_host(url) else {
+        return Err("the push target has no http or https host");
     };
-    if let Some(reason) = refused_url(&target.url, Some(own)).await {
-        return Some(reason);
+    let mut addrs: Vec<SocketAddr> = Vec::new();
+    if let Ok(resolved) = tokio::net::lookup_host((host.as_str(), port)).await {
+        addrs.extend(resolved);
     }
-    tokio::net::lookup_host((host.as_str(), port))
-        .await
-        .is_err()
-        .then_some("the push target does not resolve")
+    let own = [own];
+    if addrs
+        .iter()
+        .any(|addr| verdandi_core::push::refused(addr.ip(), &own))
+    {
+        return Err("the push target resolves to a refused address");
+    }
+    if addrs.is_empty() {
+        return Err("the push target does not resolve");
+    }
+    reqwest::Client::builder()
+        .timeout(POST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(&host, &addrs)
+        .build()
+        .map_err(|_| "the push client did not start")
 }
 
 pub(crate) async fn refused_url(url: &str, own: Option<IpAddr>) -> Option<&'static str> {
@@ -467,6 +470,7 @@ fn clip(text: &str, cap: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
 
     fn ids() -> Vec<MessageId> {
         [
@@ -754,6 +758,50 @@ mod tests {
             SIGNED_BODY.as_bytes(),
             timestamp_of(&header)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_refused_push_target_is_not_pinned() {
+        assert_eq!(
+            pin(
+                "http://127.0.0.1:1",
+                "127.0.0.1".parse().expect("an address")
+            )
+            .await
+            .err(),
+            Some("the push target resolves to a refused address")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pinned_client_reaches_the_resolved_address() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a listener");
+        let port = listener.local_addr().expect("a local address").port();
+        let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&served);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("a connection");
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .await
+                .expect("a written response");
+        });
+        let url = format!("http://localhost:{port}/x");
+        let client = pin(&url, "127.0.0.2".parse().expect("an address"))
+            .await
+            .expect("a pinned client");
+        let response = client
+            .post(&url)
+            .body("[]")
+            .send()
+            .await
+            .expect("a response");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        server.await.expect("a served request");
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

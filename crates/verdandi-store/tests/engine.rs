@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::future::Future;
 use std::io;
 use std::ops::Bound;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -454,6 +454,36 @@ fn a_dead_copy_gets_a_new_id_and_a_dead_copy_of_it_keeps_the_first_origin() {
             .all(|c| c.origin.as_ref().map(|o| (o.id, o.stream.as_str()))
                 == Some((published[0], "s")))
     );
+    stop(&rt, node).expect("clean stop");
+}
+
+#[test]
+fn a_reply_to_a_dead_copy_is_refused_as_a_bad_name() {
+    let rt = runtime();
+    let fs = FaultFs::new(10, 1 << 40);
+    let clock = TestClock::new(1_000);
+    let node = boot(&rt, &fs, Path::new(DATA), &clock);
+    let awaited = NewMessage {
+        stream: "s".to_owned(),
+        headers: vec![("vd-await".to_owned(), verdandi_core::answers::prefix("s"))],
+        value: b"question".to_vec(),
+        timing: Timing::default(),
+    };
+    let published = rt
+        .block_on(node.handle.publish(vec![awaited], None))
+        .expect("publish");
+    let id = verdandi_core::nth_id(published.first, 0).expect("id");
+    let (receipt, _) = leased(rt.block_on(node.handle.take(take("g", "s", 1))));
+    rt.block_on(node.handle.settle(receipt, bury(&[id])))
+        .expect("dead settle");
+    let (receipt, dead) = leased(rt.block_on(node.handle.take(take("g", "s.dead.g", 1))));
+    let copy = read_one(&rt, &node, &dead[0]).expect("dead copy");
+    let refused = rt.block_on(node.handle.settle_reply(
+        receipt,
+        ack(&[copy.id]),
+        b"answer".to_vec(),
+    ));
+    assert_eq!(refused, Err(Error::BadName));
     stop(&rt, node).expect("clean stop");
 }
 
@@ -2026,6 +2056,45 @@ fn a_read_damage_of_a_run_that_compaction_moved_leaves_the_moved_run() {
 }
 
 #[test]
+fn a_compacted_input_is_not_streamable_while_it_stays_listed() {
+    let rt = runtime();
+    let fs = FaultFs::new(65, 1 << 40);
+    let clock = TestClock::new(1_000);
+    let node = boot(&rt, &fs, Path::new(DATA), &clock);
+    for round in 0..2 {
+        publish(&rt, &node, "s", &[format!("keep {round}").as_bytes()]);
+        publish(&rt, &node, "gone", &[&[b'g'; 16384][..]]);
+        clock.advance(IDLE_SEAL_MS);
+        rt.block_on(node.handle.damage()).expect("a tick");
+    }
+    let inputs: BTreeSet<SegmentId> = rt
+        .block_on(node.handle.segments())
+        .expect("segments")
+        .into_iter()
+        .collect();
+    assert_eq!(inputs.len(), 2, "{inputs:?}");
+    rt.block_on(node.handle.delete_stream("gone".to_owned()))
+        .expect("delete");
+    rt.block_on(node.handle.compact()).expect("compact");
+    let listed: BTreeSet<SegmentId> = rt
+        .block_on(node.handle.segments())
+        .expect("segments")
+        .into_iter()
+        .collect();
+    let streamable: BTreeSet<SegmentId> = rt
+        .block_on(node.handle.streamable())
+        .expect("streamable")
+        .into_iter()
+        .collect();
+    assert!(inputs.iter().all(|id| listed.contains(id)), "{listed:?}");
+    assert!(inputs.is_disjoint(&streamable), "{streamable:?}");
+    let live: BTreeSet<SegmentId> = listed.difference(&inputs).copied().collect();
+    assert_eq!(live.len(), 1, "{listed:?}");
+    assert_eq!(streamable, live);
+    stop(&rt, node).expect("clean stop");
+}
+
+#[test]
 fn a_real_restart_recovers_the_parquet_map() {
     let rt = runtime();
     std::fs::create_dir_all(env!("CARGO_TARGET_TMPDIR")).expect("target tmp dir");
@@ -2102,6 +2171,132 @@ fn a_real_restart_recovers_the_parquet_map() {
         before.covered
     );
     second.task.abort();
+}
+
+#[test]
+fn a_recovered_tombstone_dirties_the_parquet_segment_it_covers() {
+    let rt = runtime();
+    std::fs::create_dir_all(env!("CARGO_TARGET_TMPDIR")).expect("target tmp dir");
+    let dir = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("temp dir");
+    let clock = TestClock::new(1_000);
+    let first = boot(&rt, &RealFs, dir.path(), &clock);
+    let dead: Vec<Vec<u8>> = (0..6)
+        .map(|_| format!(r#"{{"amount":0,"pad":"{}"}}"#, "x".repeat(100)).into_bytes())
+        .collect();
+    let dead: Vec<&[u8]> = dead.iter().map(Vec::as_slice).collect();
+    publish(&rt, &first, "s", &dead);
+    rt.block_on(first.handle.delete_stream("s".to_owned()))
+        .expect("delete");
+    publish(
+        &rt,
+        &first,
+        "s",
+        &[&b"{\"amount\":1}"[..], &b"{\"amount\":2}"[..]],
+    );
+    clock.advance(IDLE_SEAL_MS);
+    rt.block_on(first.handle.compact()).expect("compact");
+    let mut listed = rt.block_on(first.handle.parquet_files("s")).expect("files");
+    for _ in 0..60 {
+        if !listed.is_empty() {
+            break;
+        }
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(50)).await });
+        listed = rt.block_on(first.handle.parquet_files("s")).expect("files");
+    }
+    let segment = listed.first().expect("a listed segment").segment;
+    let path = listed[0].path.clone();
+    assert!(path.exists(), "no parquet file at {path:?}");
+    stop(&rt, first).expect("clean stop");
+
+    let second = boot(&rt, &RealFs, dir.path(), &clock);
+    assert!(
+        rt.block_on(second.handle.parquet_files("s"))
+            .expect("files")
+            .iter()
+            .any(|file| file.segment == segment),
+        "the segment was not mapped on the second boot"
+    );
+    rt.block_on(second.handle.delete_stream("s".to_owned()))
+        .expect("delete");
+    stop(&rt, second).expect("clean stop");
+    assert!(path.exists(), "the delete removed the parquet file");
+
+    let third = boot(&rt, &RealFs, dir.path(), &clock);
+    let dirty = rt.block_on(third.handle.dirty()).expect("dirty");
+    assert!(dirty.contains(&segment), "{dirty:?} {segment}");
+    assert!(
+        rt.block_on(third.handle.parquet_files("s"))
+            .expect("files")
+            .is_empty(),
+        "the stale segment is still listed"
+    );
+    stop(&rt, third).expect("clean stop");
+}
+
+#[test]
+fn a_read_only_parquet_file_is_still_listed() {
+    let rt = runtime();
+    std::fs::create_dir_all(env!("CARGO_TARGET_TMPDIR")).expect("target tmp dir");
+    let dir = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("temp dir");
+    let clock = TestClock::new(1_000);
+    let node = boot(&rt, &RealFs, dir.path(), &clock);
+    let dead: Vec<Vec<u8>> = (0..6)
+        .map(|_| format!(r#"{{"amount":0,"pad":"{}"}}"#, "x".repeat(100)).into_bytes())
+        .collect();
+    let dead: Vec<&[u8]> = dead.iter().map(Vec::as_slice).collect();
+    publish(&rt, &node, "s", &dead);
+    rt.block_on(node.handle.delete_stream("s".to_owned()))
+        .expect("delete");
+    publish(
+        &rt,
+        &node,
+        "s",
+        &[&b"{\"amount\":1}"[..], &b"{\"amount\":2}"[..]],
+    );
+    clock.advance(IDLE_SEAL_MS);
+    rt.block_on(node.handle.compact()).expect("compact");
+    let mut listed = rt.block_on(node.handle.parquet_files("s")).expect("files");
+    for _ in 0..60 {
+        if !listed.is_empty() {
+            break;
+        }
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(50)).await });
+        listed = rt.block_on(node.handle.parquet_files("s")).expect("files");
+    }
+    let segment = listed.first().expect("a listed segment").segment;
+    let path = listed[0].path.clone();
+    let mode = std::fs::metadata(&path)
+        .expect("metadata")
+        .permissions()
+        .mode();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).expect("read only");
+    assert!(
+        RealFs.open(&path).is_err(),
+        "the read-only probe must fail for this test to mean anything"
+    );
+    let read_only = rt.block_on(node.handle.parquet_files("s")).expect("files");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("restore");
+    assert_eq!(
+        read_only
+            .iter()
+            .map(|file| file.segment)
+            .collect::<Vec<_>>(),
+        vec![segment]
+    );
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("unreadable");
+    assert!(
+        rt.block_on(node.handle.parquet_files("s"))
+            .expect("files")
+            .is_empty()
+    );
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("readable");
+    std::fs::remove_file(&path).expect("remove");
+    assert!(
+        rt.block_on(node.handle.parquet_files("s"))
+            .expect("files")
+            .is_empty()
+    );
+    node.task.abort();
 }
 
 #[test]

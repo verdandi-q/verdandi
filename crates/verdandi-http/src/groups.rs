@@ -5,7 +5,6 @@ use axum::Json;
 use axum::body::Body;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -15,6 +14,7 @@ use verdandi_core::group::{Config, GroupStats, Push};
 use verdandi_core::ids::MessageId;
 use verdandi_core::names;
 
+use crate::auth::hidden_group;
 use crate::error::{ErrorBody, Fail, NAMES};
 use crate::publish::{read, time_ms};
 use crate::{Node, ready};
@@ -55,14 +55,6 @@ where
     D: serde::Deserializer<'de>,
 {
     T::deserialize(deserializer).map(Some)
-}
-
-fn no_group(group: &str) -> Fail {
-    Fail::new(
-        StatusCode::NOT_FOUND,
-        format!("no group {group} exists"),
-        format!("take as the group to create it: GET /s/{{stream}}?group={group}"),
-    )
 }
 
 fn config_json(config: &Config) -> serde_json::Value {
@@ -135,7 +127,7 @@ pub(crate) async fn progress(handle: &Handle, group: String) -> Result<Progress,
     let stats = handle
         .group_stats(group.clone())
         .await?
-        .ok_or_else(|| no_group(&group))?;
+        .ok_or_else(hidden_group)?;
     let config = handle.config(group).await?.unwrap_or(Config {
         filter: None,
         push: None,
@@ -262,7 +254,7 @@ pub async fn patch(
     handle
         .group_stats(group.clone())
         .await?
-        .ok_or_else(|| no_group(&group))?;
+        .ok_or_else(hidden_group)?;
     let stored = handle.config(group.clone()).await?.unwrap_or(Config {
         filter: None,
         push: None,

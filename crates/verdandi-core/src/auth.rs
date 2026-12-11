@@ -170,6 +170,7 @@ pub fn digests_equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
 }
 
 pub fn hkdf_sha256(ikm: &[u8], info: &[u8], out: &mut [u8]) {
+    assert!(out.len() <= 255 * 32, "the HKDF output is over 255 blocks");
     let mut mac = HmacSha256::new_from_slice(&[]).expect("an empty salt always fits");
     mac.update(ikm);
     let prk = mac.finalize().into_bytes();
@@ -187,7 +188,9 @@ pub fn hkdf_sha256(ikm: &[u8], info: &[u8], out: &mut [u8]) {
         let n = (out.len() - done).min(32);
         out[done..done + n].copy_from_slice(&block[..n]);
         done += n;
-        counter += 1;
+        if done < out.len() {
+            counter += 1;
+        }
     }
 }
 
@@ -247,4 +250,40 @@ pub fn base64url_encode(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_digest_comparison_folds_every_byte() {
+        let base = [0x5au8; 32];
+        assert!(digests_equal(&base, &base));
+        for index in 0..32 {
+            let mut other = base;
+            other[index] ^= 1;
+            assert!(!digests_equal(&other, &base), "a at {index}");
+            assert!(!digests_equal(&base, &other), "b at {index}");
+        }
+    }
+
+    #[test]
+    fn an_hkdf_output_at_the_block_cap_is_accepted() {
+        let ikm = [0x42u8; 32];
+        let mut block = [0u8; 32];
+        hkdf_sha256(&ikm, b"cap", &mut block);
+        let mut out = [0u8; 255 * 32];
+        hkdf_sha256(&ikm, b"cap", &mut out);
+        assert_eq!(out.len(), 8_160);
+        assert_eq!(out[..32], block);
+        assert_ne!(out[..32], out[32..64]);
+    }
+
+    #[test]
+    #[should_panic(expected = "255 blocks")]
+    fn an_hkdf_output_one_byte_over_the_block_cap_is_refused() {
+        let mut out = [0u8; 255 * 32 + 1];
+        hkdf_sha256(&[0x42u8; 32], b"cap", &mut out);
+    }
 }

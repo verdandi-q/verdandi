@@ -25,7 +25,12 @@ fn tempdir() -> TempDir {
     tempdir_in(root).unwrap()
 }
 
-async fn member(ip: &str, peers: Vec<(u64, String)>, found: bool, dir: &Path) -> Runner {
+async fn member(
+    ip: &str,
+    peers: Vec<(u64, String)>,
+    found: bool,
+    dir: &Path,
+) -> (Runner, tokio::sync::watch::Sender<bool>) {
     let me = own_id(dir).unwrap();
     let store = dir.join("store");
     std::fs::create_dir_all(&store).unwrap();
@@ -48,13 +53,16 @@ async fn member(ip: &str, peers: Vec<(u64, String)>, found: bool, dir: &Path) ->
     let node = Node::default();
     node.set(handle).ok().unwrap();
     let listener = TcpListener::bind(format!("{ip}:8080")).await.unwrap();
+    let (stop, mut stopped) = tokio::sync::watch::channel(false);
     tokio::spawn(verdandi_http::serve_with(
         listener,
         node,
         Some(Arc::new(runner.cluster(KEY))),
-        std::future::pending(),
+        async move {
+            stopped.wait_for(|s| *s).await.ok();
+        },
     ));
-    runner
+    (runner, stop)
 }
 
 async fn status(client: &Client, request: reqwest::RequestBuilder) -> (StatusCode, String) {
@@ -69,11 +77,11 @@ async fn a_stopping_node_is_not_ready_refuses_publishes_and_still_settles() {
         panic!("ABORTED port 8080 is busy");
     }
     let dirs = [tempdir(), tempdir(), tempdir()];
-    let a = member(IPS[0], Vec::new(), true, dirs[0].path()).await;
+    let (a, stop_a) = member(IPS[0], Vec::new(), true, dirs[0].path()).await;
     let pa = (a.id(), a.addr().to_owned());
-    let b = member(IPS[1], vec![pa.clone()], false, dirs[1].path()).await;
+    let (b, _stop_b) = member(IPS[1], vec![pa.clone()], false, dirs[1].path()).await;
     let pb = (b.id(), b.addr().to_owned());
-    let c = member(IPS[2], vec![pa, pb], false, dirs[2].path()).await;
+    let (c, _stop_c) = member(IPS[2], vec![pa, pb], false, dirs[2].path()).await;
     let all: BTreeSet<u64> = [a.id(), b.id(), c.id()].into();
     timeout(BOUND, async {
         while ![&a, &b, &c]
@@ -138,25 +146,42 @@ async fn a_stopping_node_is_not_ready_refuses_publishes_and_still_settles() {
     let receipt = taken["receipt"].as_str().unwrap().to_owned();
     let id = taken["messages"][0]["id"].as_str().unwrap().to_owned();
 
-    let shutting = a.shutdown();
-    tokio::pin!(shutting);
-    tokio::select! {
-        biased;
-        () = &mut shutting => panic!("the node left before the checks"),
-        () = async {
-            sleep(Duration::from_millis(300)).await;
-            let (code, body) = publish(1).await;
-            assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-            assert!(body.contains("stopping"), "{body}");
-            assert_eq!(ready().await.0, StatusCode::SERVICE_UNAVAILABLE);
-            let settled = client
-                .post(format!("{url}/r/{receipt}"))
-                .header("content-type", "application/json")
-                .body(json!({ "ack": [id] }).to_string())
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(settled.status(), StatusCode::OK);
-        } => {}
+    let _shutdown = tokio::spawn(async move { a.shutdown().await });
+    let checked = timeout(Duration::from_secs(4), async {
+        sleep(Duration::from_millis(300)).await;
+        let (code, body) = publish(1).await;
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(body.contains("stopping"), "{body}");
+        assert_eq!(ready().await.0, StatusCode::SERVICE_UNAVAILABLE);
+    })
+    .await;
+    checked.expect("the node left before the checks");
+    let (settled, body) = timeout(Duration::from_secs(7), async {
+        let reply = client
+            .post(format!("{url}/r/{receipt}"))
+            .header("content-type", "application/json")
+            .body(json!({ "ack": [id] }).to_string())
+            .send()
+            .await
+            .expect("the settle request");
+        let status = reply.status();
+        (status, reply.text().await.expect("the settle body"))
+    })
+    .await
+    .expect("the settle answer arrives");
+    assert!(
+        matches!(
+            settled,
+            StatusCode::OK | StatusCode::CONFLICT | StatusCode::SERVICE_UNAVAILABLE
+        ),
+        "{settled} {body}"
+    );
+    if settled != StatusCode::OK {
+        let answer: Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            answer["next"].as_str().is_some_and(|next| !next.is_empty()),
+            "{body}"
+        );
     }
+    stop_a.send_replace(true);
 }

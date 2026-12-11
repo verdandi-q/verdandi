@@ -16,7 +16,6 @@ use verdandi_core::answers;
 use verdandi_core::ids::MessageId;
 use verdandi_store::engine::Handle;
 
-use crate::auth::hidden_stream;
 use crate::error::{ErrorBody, Fail};
 use crate::route::Route;
 use crate::take::capped;
@@ -25,7 +24,6 @@ use crate::{Cluster, Node, reads, ready};
 const WAIT_MAX_S: u64 = 60;
 const SCAN_LIMIT: usize = 1000;
 const SCAN_BYTES: usize = 1 << 20;
-const POLL: Duration = Duration::from_millis(250);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,26 +58,21 @@ pub async fn answer(
     let route = Route::of(cluster, &headers)?;
     let Path(text) = path.map_err(|e| Fail::bad(e.body_text(), "check the handle"))?;
     let Some((stream, id)) = answers::decode(&text) else {
-        return Err(hidden_stream(&text));
+        return Err(hidden_answer());
     };
     let Query(wait) = query.map_err(|e| Fail::bad(e.body_text(), "check the query parameters"))?;
     let wait = capped(wait.wait.unwrap_or(0), WAIT_MAX_S, "wait")?;
-    let probe = reads::merged(
-        handle,
-        route.as_ref(),
-        &stream,
-        Bound::Included(id),
-        SCAN_LIMIT,
-    )
-    .await?;
+    let probe = merged_hidden(handle, route.as_ref(), &stream, Bound::Included(id)).await?;
     let wanted = id.to_string();
     if !probe.iter().any(|(found, _)| *found == wanted) {
-        return Err(hidden_stream(&text));
+        return Err(hidden_answer());
     }
     let link = format!("</a/{text}?wait={wait}>; rel=\"next\"");
     let total = Duration::from_secs(wait);
-    let mut slept = Duration::ZERO;
+    let deadline = tokio::time::Instant::now() + total;
+    let mut applied = handle.applied();
     loop {
+        let seen = applied.borrow_and_update().0;
         if let Some(message) = answered(handle, route.as_ref(), &stream, id, &text).await? {
             return Ok((
                 StatusCode::OK,
@@ -87,16 +80,49 @@ pub async fn answer(
             )
                 .into_response());
         }
-        if slept >= total {
-            return Ok((StatusCode::NO_CONTENT, [(header::LINK, link)]).into_response());
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(POLL.min(total - slept)) => slept += POLL,
-            _ = stopping.wait_for(|stop| *stop) => {
-                return Ok((StatusCode::NO_CONTENT, [(header::LINK, link)]).into_response());
+        loop {
+            tokio::select! {
+                changed = applied.changed() => if changed.is_err() {
+                    return Ok((StatusCode::NO_CONTENT, [(header::LINK, link)]).into_response());
+                },
+                _ = tokio::time::sleep_until(deadline) => {
+                    return Ok((StatusCode::NO_CONTENT, [(header::LINK, link)]).into_response());
+                }
+                _ = stopping.wait_for(|stop| *stop) => {
+                    return Ok((StatusCode::NO_CONTENT, [(header::LINK, link)]).into_response());
+                }
+            }
+            let now = applied.borrow_and_update();
+            if now.0 != seen + 1 || now.1.iter().any(|s| s == &stream) {
+                break;
             }
         }
     }
+}
+
+pub(crate) fn hidden_answer() -> Fail {
+    Fail::new(
+        StatusCode::NOT_FOUND,
+        "no answer exists for this handle",
+        "read the guide: GET / with Accept: text/plain",
+    )
+}
+
+async fn merged_hidden(
+    handle: &Handle,
+    route: Option<&Route>,
+    stream: &str,
+    from: Bound<MessageId>,
+) -> Result<Vec<reads::Item>, Fail> {
+    reads::merged(handle, route, stream, from, SCAN_LIMIT)
+        .await
+        .map_err(|fail| {
+            if fail.status() == StatusCode::NOT_FOUND {
+                hidden_answer()
+            } else {
+                fail
+            }
+        })
 }
 
 async fn answered(
@@ -106,7 +132,7 @@ async fn answered(
     after: MessageId,
     reply_to: &str,
 ) -> Result<Option<Box<RawValue>>, Fail> {
-    let items = reads::merged(handle, route, stream, Bound::Excluded(after), SCAN_LIMIT).await?;
+    let items = merged_hidden(handle, route, stream, Bound::Excluded(after)).await?;
     let mut bytes = 0usize;
     for (_, raw) in &items {
         let view = serde_json::from_str::<Value>(raw.get()).map_err(|e| {

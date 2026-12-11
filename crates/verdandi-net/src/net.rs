@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Result;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -13,8 +13,11 @@ use verdandi_core::chaos::{Chaos, Spec};
 use verdandi_core::keys::Keys;
 use verdandi_node::Msg;
 
+use crate::hello::WIRE_VERSION;
 use crate::link::{Link, Reader, Writer};
 use crate::{ClusterId, MAX_FRAME};
+
+pub const FRAME_VERSION: u8 = 0xFF;
 
 const QUEUE: usize = 1024;
 const INBOUND: usize = 4096;
@@ -102,6 +105,7 @@ struct Inner {
     me: u64,
     addr: String,
     peers: Mutex<HashMap<u64, Arc<Peer>>>,
+    versions: Mutex<BTreeMap<u64, u8>>,
     blocked: Mutex<HashSet<u64>>,
     dropped: AtomicU64,
     foreign: AtomicU64,
@@ -141,6 +145,7 @@ impl Net {
             me,
             addr: listener.local_addr()?.to_string(),
             peers: Mutex::default(),
+            versions: Mutex::default(),
             blocked: Mutex::default(),
             dropped: AtomicU64::new(0),
             foreign: AtomicU64::new(0),
@@ -205,6 +210,10 @@ impl Net {
 
     pub fn set_cluster(&self, id: Option<ClusterId>) {
         *self.0.cluster.lock().unwrap() = id;
+    }
+
+    pub fn set_version(&self, id: u64, version: u8) {
+        self.0.versions.lock().unwrap().insert(id, version);
     }
 
     pub fn set_chaos(&self, chaos: Arc<Chaos>) {
@@ -372,7 +381,7 @@ impl Net {
             let write = async {
                 tokio::select! {
                     () = close.notified() => true,
-                    () = net.0.write_loop(&peer, wr, &good) => false,
+                    () = net.0.write_loop(id, &peer, wr, &good) => false,
                 }
             };
             tokio::select! {
@@ -436,6 +445,10 @@ impl Inner {
         armed.chaos.cut_at(peer, armed.start.elapsed())
     }
 
+    fn version(&self, id: u64) -> u8 {
+        self.versions.lock().unwrap().get(&id).copied().unwrap_or(1)
+    }
+
     fn is_blocked(&self, id: u64) -> bool {
         self.blocked.lock().unwrap().contains(&id)
     }
@@ -483,14 +496,17 @@ impl Inner {
         }
     }
 
-    async fn write_loop(&self, peer: &Peer, mut wr: Writer, good: &AtomicBool) {
-        let ping = postcard::to_allocvec(&Env::Ping).expect("an Env always encodes");
+    async fn write_loop(&self, id: u64, peer: &Peer, mut wr: Writer, good: &AtomicBool) {
         loop {
+            let version = self.version(id);
             let next = {
                 let queue = peer.queue.lock().unwrap();
                 queue.items.front().map(|env| {
                     (
-                        postcard::to_allocvec(env).expect("an Env always encodes"),
+                        frame(
+                            &postcard::to_allocvec(env).expect("an Env always encodes"),
+                            version,
+                        ),
                         queue.head,
                     )
                 })
@@ -499,6 +515,10 @@ impl Inner {
                 tokio::select! {
                     () = peer.wake.notified() => {}
                     () = sleep(PING) => {
+                        let ping = frame(
+                            &postcard::to_allocvec(&Env::Ping).expect("an Env always encodes"),
+                            self.version(id),
+                        );
                         if wr.send_bytes(&ping).await.is_err() {
                             return;
                         }
@@ -523,8 +543,12 @@ impl Inner {
     }
 
     async fn inbound(&self, from: u64, bytes: &[u8]) -> bool {
-        let Ok(env) = postcard::from_bytes::<Env>(bytes) else {
-            return false;
+        let env = match postcard::from_bytes::<Env>(bytes) {
+            Ok(env) => env,
+            Err(_) => match unframe(bytes).map(postcard::from_bytes::<Env>) {
+                Some(Ok(env)) => env,
+                _ => return false,
+            },
         };
         if matches!(env, Env::Direct(..)) && self.chaos_cut(from) {
             return true;
@@ -554,6 +578,21 @@ impl Inner {
             }
         }
     }
+}
+
+fn frame(bytes: &[u8], version: u8) -> Vec<u8> {
+    if version >= WIRE_VERSION {
+        let mut framed = Vec::with_capacity(bytes.len() + 1);
+        framed.push(FRAME_VERSION);
+        framed.extend_from_slice(bytes);
+        framed
+    } else {
+        bytes.to_vec()
+    }
+}
+
+fn unframe(bytes: &[u8]) -> Option<&[u8]> {
+    bytes.strip_prefix(&[FRAME_VERSION])
 }
 
 fn ack_kind(msg: &Msg) -> bool {
@@ -655,5 +694,43 @@ mod tests {
         ] {
             assert!(!fetch_kind(&msg), "{msg:?}");
         }
+    }
+
+    #[test]
+    fn a_v1_frame_is_unchanged() {
+        let bytes =
+            postcard::to_allocvec(&Env::Direct(None, Wire::default(), block())).expect("encodes");
+        assert_eq!(frame(&bytes, 1), bytes);
+    }
+
+    #[test]
+    fn a_v2_frame_round_trips() {
+        let bytes =
+            postcard::to_allocvec(&Env::Direct(None, Wire::default(), block())).expect("encodes");
+        let framed = frame(&bytes, 2);
+        assert_eq!(framed[0], FRAME_VERSION);
+        assert_eq!(unframe(&framed), Some(bytes.as_slice()));
+        assert!(postcard::from_bytes::<Env>(&framed).is_err());
+    }
+
+    #[test]
+    fn the_prefix_cannot_be_mistaken_for_a_ping() {
+        let ping = postcard::to_allocvec(&Env::Ping).expect("encodes");
+        assert_eq!(ping, [2]);
+        assert_eq!(frame(&ping, 1), ping);
+        assert_eq!(frame(&ping, 2)[0], FRAME_VERSION);
+    }
+
+    #[test]
+    fn an_unknown_peer_still_decodes_a_prefixed_frame() {
+        let env = Env::Direct(None, Wire::default(), block());
+        let bytes = postcard::to_allocvec(&env).expect("encodes");
+        let framed = frame(&bytes, 2);
+        assert!(postcard::from_bytes::<Env>(&framed).is_err());
+        let raw = unframe(&framed).expect("a prefixed frame strips");
+        assert!(matches!(
+            postcard::from_bytes::<Env>(raw).expect("the payload decodes"),
+            Env::Direct(..)
+        ));
     }
 }

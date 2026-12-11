@@ -13,9 +13,10 @@ pub fn decode(bytes: &[u8]) -> Result<Msg, Error> {
 mod link;
 pub use link::{Link, MAX_FRAME, key_ok};
 mod net;
-pub use net::{Net, Wire};
+pub use net::{FRAME_VERSION, Net, Wire};
 mod hello;
 pub use hello::{
-    ClusterId, HELLO_MAX, Hello, MEMBERS_MAX, Members, Reply, open, open_any, open_any_with_key,
-    open_members, open_members_any, seal, seal_members,
+    ClusterId, HELLO_MAX, Hello, MEMBERS_MAX, Members, Reply, WIRE_VERSION, open, open_any,
+    open_any_versioned, open_any_with_key, open_members, open_members_any, open_members_versioned,
+    seal, seal_members,
 };

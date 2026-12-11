@@ -990,3 +990,117 @@ async fn a_token_searches_only_the_streams_it_may_read() {
     assert_eq!(taken(&admin_secret), hidden, "{}", admin_secret.body);
     node.stop().await;
 }
+
+#[tokio::test]
+async fn a_denied_answer_and_a_bad_handle_get_the_same_404_body() {
+    let secret = b"0123456789abcdef01234567";
+    let grants = vec![
+        grant(Permission::Publish, "s"),
+        grant(Permission::Read, "orders*"),
+    ];
+    let (token, record) = token("a1b2c3d4e5f60708", secret, "alice", grants.clone());
+    let state = state(
+        vec![user("alice", &["writer"])],
+        vec![role("writer", grants)],
+        vec![record],
+    );
+    let (_dir, node) = boot(state, true).await;
+    let publish = call(
+        node.request(Method::POST, "/s/s?await=reply", Some(&token))
+            .body(r#"{"ask":1}"#),
+    )
+    .await;
+    assert_eq!(publish.status, StatusCode::CREATED, "{}", publish.body);
+    let handle = publish.body["await"].as_str().expect("a handle").to_owned();
+    let denied = call(node.request(Method::GET, &format!("/a/{handle}"), Some(&token))).await;
+    refused(&denied, StatusCode::NOT_FOUND);
+    let garbage = call(node.request(Method::GET, "/a/not-a-handle", Some(&token))).await;
+    refused(&garbage, StatusCode::NOT_FOUND);
+    assert_eq!(
+        denied.bytes, garbage.bytes,
+        "{} {}",
+        denied.body, garbage.body
+    );
+    assert_eq!(
+        denied.body,
+        json!({
+            "error": "no answer exists for this handle",
+            "next": "read the guide: GET / with Accept: text/plain",
+        }),
+        "{}",
+        denied.body
+    );
+    let text = String::from_utf8_lossy(&denied.bytes).into_owned();
+    assert!(!text.contains(&handle), "{text}");
+    assert!(!text.contains("no stream s exists"), "{text}");
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn a_missing_group_and_a_denied_group_get_the_same_404_body() {
+    let (orders, orders_record) = token(
+        "a1b2c3d4e5f60708",
+        b"0123456789abcdef01234567",
+        "alice",
+        vec![],
+    );
+    let (other, other_record) = token(
+        "b1b2c3d4e5f60708",
+        b"1123456789abcdef01234567",
+        "bob",
+        vec![],
+    );
+    let state = state(
+        vec![user("alice", &["writer"]), user("bob", &[])],
+        vec![role(
+            "writer",
+            vec![
+                grant(Permission::Publish, "orders*"),
+                grant(Permission::Read, "orders*"),
+                grant(Permission::Consume, "orders*"),
+            ],
+        )],
+        vec![orders_record, other_record],
+    );
+    let (_dir, node) = boot(state, true).await;
+    let denied_billing = call(node.request(Method::GET, "/g/billing", Some(&other))).await;
+    refused(&denied_billing, StatusCode::NOT_FOUND);
+    let denied_missing = call(node.request(Method::GET, "/g/nothere", Some(&other))).await;
+    refused(&denied_missing, StatusCode::NOT_FOUND);
+    let missing_granted = call(node.request(Method::GET, "/g/nothere", Some(&orders))).await;
+    refused(&missing_granted, StatusCode::NOT_FOUND);
+    assert_eq!(
+        denied_billing.bytes, denied_missing.bytes,
+        "{} {}",
+        denied_billing.body, denied_missing.body
+    );
+    assert_eq!(
+        denied_missing.bytes, missing_granted.bytes,
+        "{} {}",
+        denied_missing.body, missing_granted.body
+    );
+    for reply in [&denied_billing, &denied_missing, &missing_granted] {
+        let text = String::from_utf8_lossy(&reply.bytes).into_owned();
+        assert!(!text.contains("no stream"), "{text}");
+    }
+    assert_eq!(
+        denied_billing.body,
+        json!({
+            "error": "no group with this name exists",
+            "next": "take as the group to create it: GET /s/{stream}?group={group}",
+        }),
+        "{}",
+        denied_billing.body
+    );
+    let publish = call(
+        node.request(Method::POST, "/s/orders", Some(&orders))
+            .body(r#"{"n":1}"#),
+    )
+    .await;
+    assert_eq!(publish.status, StatusCode::CREATED, "{}", publish.body);
+    let take = call(node.request(Method::GET, "/s/orders?group=orders", Some(&orders))).await;
+    assert_eq!(take.status, StatusCode::OK, "{}", take.body);
+    let stats = call(node.request(Method::GET, "/g/orders", Some(&orders))).await;
+    assert_eq!(stats.status, StatusCode::OK, "{}", stats.body);
+    node.stop().await;
+}

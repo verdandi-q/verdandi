@@ -160,6 +160,7 @@ pub enum AggError {
     BadField(String),
     BadPercentile(String),
     ForbiddenField(String),
+    NoStreams,
 }
 
 impl AggError {
@@ -177,6 +178,7 @@ impl AggError {
             AggError::ForbiddenField(field) => {
                 format!("field {field} is not allowed in an aggregate.")
             }
+            AggError::NoStreams => "aggregate has no streams.".to_owned(),
         }
     }
 
@@ -190,6 +192,7 @@ impl AggError {
             AggError::BadField(_) => "Use value.a.b or header.name.",
             AggError::BadPercentile(_) => "Use a number above 0 and at most 100.",
             AggError::ForbiddenField(_) => "Use value.a.b or header.name.",
+            AggError::NoStreams => "Name at least one stream.",
         }
     }
 }
@@ -554,7 +557,7 @@ pub struct Plan {
 #[derive(Clone, Copy, Debug)]
 pub struct Window<'a> {
     pub file: &'a str,
-    pub stream: &'a str,
+    pub streams: &'a [&'a str],
     pub segment: &'a str,
     pub since_ms: u64,
     pub until_ms: u64,
@@ -583,15 +586,18 @@ pub fn select(
     group: Option<&Field>,
     window: &Window<'_>,
     map: &FieldMap,
-) -> Result<Plan, AggError> {
+) -> Result<(Plan, usize), AggError> {
     if aggs.is_empty() {
         return Err(AggError::Empty);
+    }
+    if window.streams.is_empty() {
+        return Err(AggError::NoStreams);
     }
     if let Some(filter) = window.filter {
         check_filter(filter)?;
     }
     let mut params = Vec::new();
-    let mut columns = Vec::with_capacity(aggs.len() + usize::from(group.is_some()));
+    let mut columns = Vec::with_capacity(aggs.len() + usize::from(group.is_some()) + 1);
     if let Some(field) = group {
         columns.push(format!(
             "{} AS g",
@@ -601,12 +607,18 @@ pub fn select(
     for agg in aggs {
         columns.extend(agg_sql(agg, map, &mut params)?);
     }
+    let stream_column = columns.len();
+    columns.push("stream".to_owned());
     let mut sql = String::from("SELECT ");
     sql.push_str(&columns.join(", "));
     sql.push_str(" FROM read_parquet('");
     sql.push_str(&quoted(window.file));
-    sql.push_str("') WHERE stream = ? AND segment = ? AND \"at\" >= ? AND \"at\" <= ? AND id <= ?");
-    params.push(Param::Text(window.stream.to_owned()));
+    sql.push_str("') WHERE stream IN (");
+    sql.push_str(&placeholders(window.streams.len()));
+    sql.push_str(") AND segment = ? AND \"at\" >= ? AND \"at\" <= ? AND id <= ?");
+    for stream in window.streams {
+        params.push(Param::Text((*stream).to_owned()));
+    }
     params.push(Param::Text(window.segment.to_owned()));
     params.push(Param::Int(millis(window.since_ms)));
     params.push(Param::Int(millis(window.until_ms)));
@@ -618,9 +630,11 @@ pub fn select(
         sql.push(')');
     }
     if group.is_some() {
-        sql.push_str(" GROUP BY g");
+        sql.push_str(" GROUP BY g, stream");
+    } else {
+        sql.push_str(" GROUP BY stream");
     }
-    Ok(Plan { sql, params })
+    Ok((Plan { sql, params }, stream_column))
 }
 
 pub struct Values {
@@ -633,15 +647,18 @@ pub fn values(
     group: Option<&Field>,
     window: &Window<'_>,
     map: &FieldMap,
-) -> Result<Option<Values>, AggError> {
+) -> Result<Option<(Values, usize)>, AggError> {
     if !aggs.iter().any(|agg| matches!(agg, Agg::Percentile(..))) {
         return Ok(None);
+    }
+    if window.streams.is_empty() {
+        return Err(AggError::NoStreams);
     }
     if let Some(filter) = window.filter {
         check_filter(filter)?;
     }
     let mut params = Vec::new();
-    let mut columns = Vec::with_capacity(aggs.len() + usize::from(group.is_some()));
+    let mut columns = Vec::with_capacity(aggs.len() + usize::from(group.is_some()) + 1);
     if let Some(field) = group {
         columns.push(format!(
             "{} AS g",
@@ -659,12 +676,18 @@ pub fn values(
             fields.push(key);
         }
     }
+    let stream_column = columns.len();
+    columns.push("stream".to_owned());
     let mut sql = String::from("SELECT ");
     sql.push_str(&columns.join(", "));
     sql.push_str(" FROM read_parquet('");
     sql.push_str(&quoted(window.file));
-    sql.push_str("') WHERE stream = ? AND segment = ? AND \"at\" >= ? AND \"at\" <= ? AND id <= ?");
-    params.push(Param::Text(window.stream.to_owned()));
+    sql.push_str("') WHERE stream IN (");
+    sql.push_str(&placeholders(window.streams.len()));
+    sql.push_str(") AND segment = ? AND \"at\" >= ? AND \"at\" <= ? AND id <= ?");
+    for stream in window.streams {
+        params.push(Param::Text((*stream).to_owned()));
+    }
     params.push(Param::Text(window.segment.to_owned()));
     params.push(Param::Int(millis(window.since_ms)));
     params.push(Param::Int(millis(window.until_ms)));
@@ -675,11 +698,25 @@ pub fn values(
         sql.push_str(&expression);
         sql.push(')');
     }
-    sql.push_str(" LIMIT 1000000");
-    Ok(Some(Values {
-        plan: Plan { sql, params },
-        fields,
-    }))
+    sql.push_str(" QUALIFY row_number() OVER (PARTITION BY stream) <= 1000000");
+    Ok(Some((
+        Values {
+            plan: Plan { sql, params },
+            fields,
+        },
+        stream_column,
+    )))
+}
+
+fn placeholders(count: usize) -> String {
+    let mut text = String::with_capacity(count * 3);
+    for index in 0..count {
+        if index > 0 {
+            text.push_str(", ");
+        }
+        text.push('?');
+    }
+    text
 }
 
 fn agg_sql(agg: &Agg, map: &FieldMap, params: &mut Vec<Param>) -> Result<Vec<String>, AggError> {

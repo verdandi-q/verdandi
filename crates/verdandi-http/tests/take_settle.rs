@@ -689,6 +689,41 @@ async fn an_answer_wait_gives_204_then_200_once_the_reply_lands() {
 }
 
 #[tokio::test]
+async fn a_waiting_answer_wakes_when_the_reply_is_published() {
+    let (_dir, node) = boot().await;
+    let handle = awaited(&node, r#"{"order":2}"#.to_owned()).await;
+    let started = Instant::now();
+    let publish = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let take = call(node.get("/s/s?group=g")).await;
+        let id = taken(&take)[0].clone();
+        let receipt = take.body["receipt"].as_str().expect("receipt");
+        let settled = settle_reply(&node, receipt, vec![id], json!({"ok": true})).await;
+        assert_eq!(settled.status, StatusCode::OK, "{}", settled.body);
+    };
+    let waiting = call(node.get(&format!("/a/{handle}?wait=5")));
+    let (answer, ()) = tokio::join!(waiting, publish);
+    let elapsed = started.elapsed();
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    assert_eq!(answer.body["message"]["value"], json!({"ok": true}));
+    assert!(elapsed < Duration::from_millis(400), "{elapsed:?}");
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn a_wait_with_no_reply_answers_204_with_the_link() {
+    let (_dir, node) = boot().await;
+    let handle = awaited(&node, "1".to_owned()).await;
+    let started = Instant::now();
+    let answer = call(node.get(&format!("/a/{handle}?wait=1"))).await;
+    assert_eq!(answer.status, StatusCode::NO_CONTENT, "{}", answer.body);
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    let link = answer.headers["link"].to_str().expect("text");
+    assert_eq!(link, format!("</a/{handle}?wait=1>; rel=\"next\""));
+    node.stop().await;
+}
+
+#[tokio::test]
 async fn an_answer_wait_over_its_cap_or_not_a_number_gets_400() {
     let (_dir, node) = boot().await;
     let handle = awaited(&node, "1".to_owned()).await;

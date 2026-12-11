@@ -2161,7 +2161,7 @@ impl Driver {
         all
     }
 
-    fn leave_when_done(&mut self) -> Result<()> {
+    async fn leave_when_done(&mut self) -> Result<()> {
         let stop = self.seen.lock().unwrap().stop;
         if stop && !self.stopping {
             self.stopping = true;
@@ -2173,7 +2173,12 @@ impl Driver {
             open: &none,
             held: &none,
         };
-        if self.stopping && self.node.stop_done(run, &knobs) {
+        let forced = self.node.stop_run_ms.is_some_and(|t| run >= t);
+        let settling = match self.data.as_ref() {
+            Some(data) => data.handle.settling().await.map_err(Error::other)?,
+            None => 0,
+        };
+        if self.stopping && (forced || (settling == 0 && self.node.stop_done(run, &knobs))) {
             self.step(vec![Cmd::Leave { remaining: 0 }], Vec::new())?;
         }
         Ok(())
@@ -2330,7 +2335,7 @@ impl Driver {
         if self.tick.is_multiple_of(DIGEST_MS / STEP_MS) {
             self.repair().await?;
         }
-        self.leave_when_done()
+        self.leave_when_done().await
     }
 
     async fn sample(&mut self, now: u64, run: u64) -> Result<()> {

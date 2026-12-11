@@ -630,6 +630,16 @@ impl Fs for FaultFs {
         })
     }
 
+    fn exists(&self, path: &Path) -> bool {
+        let Ok((parent, name)) = split(path) else {
+            return false;
+        };
+        let s = self.lock();
+        s.dirs
+            .get(&parent)
+            .is_some_and(|dir| dir.current.contains_key(&name))
+    }
+
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
         let mut s = self.lock();
         s.tick()?;

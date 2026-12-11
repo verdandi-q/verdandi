@@ -131,13 +131,65 @@ fn real_file(name: &str) -> (PathBuf, FileMeta) {
 fn window<'a>(file: &'a str, as_of: &'a str) -> Window<'a> {
     Window {
         file,
-        stream: "s",
+        streams: &["s"],
         segment: "00000001",
         since_ms: 1,
         until_ms: 5,
         as_of,
         filter: None,
     }
+}
+
+fn two_stream_file(name: &str) -> (PathBuf, FileMeta) {
+    let file = path(name);
+    let none = [];
+    let rows = [
+        Row {
+            id: ID_A,
+            segment: "00000001",
+            stream: "a",
+            at_ms: 1,
+            headers: &none,
+            value: br#"{"n":1,"name":"x"}"#,
+        },
+        Row {
+            id: ID_B,
+            segment: "00000001",
+            stream: "a",
+            at_ms: 2,
+            headers: &none,
+            value: br#"{"n":2,"name":"x"}"#,
+        },
+        Row {
+            id: ID_C,
+            segment: "00000001",
+            stream: "a",
+            at_ms: 3,
+            headers: &none,
+            value: br#"{"n":3,"name":"y"}"#,
+        },
+        Row {
+            id: ID_D,
+            segment: "00000001",
+            stream: "b",
+            at_ms: 4,
+            headers: &none,
+            value: br#"{"n":4,"name":"x"}"#,
+        },
+        Row {
+            id: ID_E,
+            segment: "00000001",
+            stream: "b",
+            at_ms: 5,
+            headers: &none,
+            value: br#"{"n":5,"name":"y"}"#,
+        },
+    ];
+    let sink = File::create(&file).unwrap();
+    write(sink, &rows, 1, &BTreeMap::new()).unwrap();
+    let bytes = std::fs::read(&file).unwrap();
+    let meta = read(source(&bytes)).unwrap();
+    (file, meta)
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -161,7 +213,7 @@ fn a_real_file_aggregates_exactly() {
     let file_text = file.to_str().unwrap().to_owned();
     let aggs = parse_aggs("count, sum(value.n), min(value.n), max(value.n), avg(value.n)").unwrap();
     block_on(async {
-        let plan = select(&aggs, None, &window(&file_text, ID_E), &map).unwrap();
+        let (plan, _) = select(&aggs, None, &window(&file_text, ID_E), &map).unwrap();
         let rows = engine.run(plan, Duration::from_secs(4)).await.unwrap();
         assert_eq!(
             rows,
@@ -172,12 +224,13 @@ fn a_real_file_aggregates_exactly() {
                 Out::Int(5),
                 Out::Big(15),
                 Out::Int(5),
+                Out::Text("s".to_owned()),
             ]]
         );
 
         let group = parse_group("value.name").unwrap();
         let aggs = parse_aggs("count").unwrap();
-        let plan = select(&aggs, Some(&group), &window(&file_text, ID_E), &map).unwrap();
+        let (plan, _) = select(&aggs, Some(&group), &window(&file_text, ID_E), &map).unwrap();
         let rows = engine.run(plan, Duration::from_secs(4)).await.unwrap();
         let mut buckets: Vec<(String, i64)> = rows
             .iter()
@@ -194,14 +247,91 @@ fn a_real_file_aggregates_exactly() {
         let aggs = parse_aggs("count").unwrap();
         let mut filtered = window(&file_text, ID_E);
         filtered.filter = Some(&expression);
-        let plan = select(&aggs, None, &filtered, &map).unwrap();
+        let (plan, _) = select(&aggs, None, &filtered, &map).unwrap();
         let rows = engine.run(plan, Duration::from_secs(4)).await.unwrap();
-        assert_eq!(rows, vec![vec![Out::Int(3)]]);
+        assert_eq!(rows, vec![vec![Out::Int(3), Out::Text("s".to_owned())]]);
 
         let aggs = parse_aggs("count, sum(value.n)").unwrap();
-        let plan = select(&aggs, None, &window(&file_text, ID_C), &map).unwrap();
+        let (plan, _) = select(&aggs, None, &window(&file_text, ID_C), &map).unwrap();
         let rows = engine.run(plan, Duration::from_secs(4)).await.unwrap();
-        assert_eq!(rows, vec![vec![Out::Int(3), Out::Big(6)]]);
+        assert_eq!(
+            rows,
+            vec![vec![Out::Int(3), Out::Big(6), Out::Text("s".to_owned())]]
+        );
+    });
+}
+
+#[test]
+fn two_streams_in_one_plan_keep_the_group_keys() {
+    let (file, meta) = two_stream_file("engine-two-streams.parquet");
+    let engine = Engine::open(&scratch("engine-two-streams")).unwrap();
+    let map = field_map(&file, &meta);
+    let file_text = file.to_str().unwrap().to_owned();
+    let group = parse_group("value.name").unwrap();
+    let aggs = parse_aggs("count").unwrap();
+    let streams = ["a", "b"];
+    block_on(async {
+        let win = Window {
+            file: &file_text,
+            streams: &streams,
+            segment: "00000001",
+            since_ms: 1,
+            until_ms: 5,
+            as_of: ID_E,
+            filter: None,
+        };
+        let (plan, stream_column) = select(&aggs, Some(&group), &win, &map).unwrap();
+        assert_eq!(stream_column, 2);
+        assert!(plan.sql.contains("stream IN (?, ?)"));
+        let rows = engine.run(plan, Duration::from_secs(4)).await.unwrap();
+
+        let mut together: Vec<(String, i64, String)> = rows
+            .iter()
+            .map(|row| match (&row[0], &row[1], &row[2], row.len()) {
+                (Out::Text(key), Out::Int(count), Out::Text(stream), 3) => {
+                    (key.clone(), *count, stream.clone())
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        together.sort();
+        assert_eq!(
+            together,
+            vec![
+                ("x".to_owned(), 1, "b".to_owned()),
+                ("x".to_owned(), 2, "a".to_owned()),
+                ("y".to_owned(), 1, "a".to_owned()),
+                ("y".to_owned(), 1, "b".to_owned()),
+            ]
+        );
+
+        let mut apart: Vec<(String, i64, String)> = Vec::new();
+        for stream in streams {
+            let one = [stream];
+            let win = Window {
+                file: &file_text,
+                streams: &one,
+                segment: "00000001",
+                since_ms: 1,
+                until_ms: 5,
+                as_of: ID_E,
+                filter: None,
+            };
+            let (plan, stream_column) = select(&aggs, Some(&group), &win, &map).unwrap();
+            assert_eq!(stream_column, 2);
+            assert!(plan.sql.contains("stream IN (?)"));
+            let rows = engine.run(plan, Duration::from_secs(4)).await.unwrap();
+            for row in rows {
+                match (&row[0], &row[1], &row[2]) {
+                    (Out::Text(key), Out::Int(count), Out::Text(stream)) => {
+                        apart.push((key.clone(), *count, stream.clone()))
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        apart.sort();
+        assert_eq!(apart, together);
     });
 }
 
@@ -217,9 +347,9 @@ fn a_long_query_times_out_and_the_engine_recovers() {
             engine.run(long(), Duration::from_millis(200)).await,
             Err(QueryError::Timeout)
         );
-        let plan = select(&aggs, None, &window(&file_text, ID_E), &map).unwrap();
+        let (plan, _) = select(&aggs, None, &window(&file_text, ID_E), &map).unwrap();
         let rows = engine.run(plan, Duration::from_secs(4)).await.unwrap();
-        assert_eq!(rows, vec![vec![Out::Int(5)]]);
+        assert_eq!(rows, vec![vec![Out::Int(5), Out::Text("s".to_owned())]]);
     });
 }
 
@@ -235,7 +365,7 @@ fn a_second_query_is_busy() {
         let first =
             tokio::spawn(async move { first_engine.run(long(), Duration::from_secs(2)).await });
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let plan = select(&aggs, None, &window(&file_text, ID_E), &map).unwrap();
+        let (plan, _) = select(&aggs, None, &window(&file_text, ID_E), &map).unwrap();
         let second = engine.run(plan, Duration::from_millis(200)).await;
         assert_eq!(second, Err(QueryError::Busy));
         assert_eq!(first.await.unwrap(), Err(QueryError::Timeout));

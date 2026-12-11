@@ -3,7 +3,7 @@ use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -51,6 +51,9 @@ const EARLY_CAP: usize = 1024;
 const EARLY_MS: u64 = 10_000;
 const QUEUE_CAP: usize = 64 << 20;
 const FIELD_BYTES: u64 = 64 << 20;
+const WALKS: usize = 8;
+const WALK_TTL: Duration = Duration::from_secs(300);
+const WALK_ENTRIES: usize = 262_144;
 
 pub trait Clock: Send + Sync + 'static {
     fn now_ms(&self) -> u64;
@@ -193,10 +196,17 @@ pub enum SettleBy {
     All,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalkCursor {
+    pub walk: u64,
+    pub slot: usize,
+    pub at: Address,
+}
+
 pub struct Candidates {
     pub runs: Vec<Location>,
     pub uncovered: Vec<SegmentId>,
-    pub next: Option<(usize, Address)>,
+    pub next: Option<WalkCursor>,
     pub tombstones: BTreeMap<String, MessageId>,
 }
 
@@ -313,7 +323,9 @@ enum Command {
         reply: Reply<Vec<(u64, Vec<u8>)>>,
     },
     Segments(Reply<Vec<SegmentId>>),
+    Streamable(Reply<Vec<SegmentId>>),
     Sealed(Reply<Vec<SegmentId>>),
+    Settling(Reply<usize>),
     Streams(Reply<Vec<String>>),
     Schema {
         stream: String,
@@ -323,12 +335,16 @@ enum Command {
         stream: String,
         reply: Reply<Vec<ParquetInfo>>,
     },
+    FilesMany {
+        streams: Vec<String>,
+        reply: Reply<BTreeMap<String, Vec<ParquetInfo>>>,
+    },
     Candidates {
         streams: Vec<String>,
         since_ms: u64,
         until_ms: u64,
         filter: Option<Filter>,
-        cursor: Option<(usize, Address)>,
+        cursor: Option<WalkCursor>,
         batch: usize,
         reply: Reply<Candidates>,
     },
@@ -548,6 +564,10 @@ impl Handle {
         self.call(Command::Segments).await
     }
 
+    pub async fn streamable(&self) -> Result<Vec<SegmentId>, Error> {
+        self.call(Command::Streamable).await
+    }
+
     pub async fn led(&self) -> Result<Option<BTreeSet<SegmentId>>, Error> {
         self.call(Command::Led).await
     }
@@ -575,8 +595,20 @@ impl Handle {
         .await
     }
 
+    pub async fn parquet_files_many(
+        &self,
+        streams: Vec<String>,
+    ) -> Result<BTreeMap<String, Vec<ParquetInfo>>, Error> {
+        self.call(|reply| Command::FilesMany { streams, reply })
+            .await
+    }
+
     pub async fn sealed(&self) -> Result<Vec<SegmentId>, Error> {
         self.call(Command::Sealed).await
+    }
+
+    pub async fn settling(&self) -> Result<usize, Error> {
+        self.call(Command::Settling).await
     }
 
     pub async fn snapshot(&self) -> Result<Vec<u8>, Error> {
@@ -689,7 +721,7 @@ impl Handle {
         since_ms: u64,
         until_ms: u64,
         filter: Option<Filter>,
-        cursor: Option<(usize, Address)>,
+        cursor: Option<WalkCursor>,
         batch: usize,
     ) -> Result<Candidates, Error> {
         self.call(|reply| Command::Candidates {
@@ -784,6 +816,70 @@ struct Cursor {
     next_position: u32,
 }
 
+struct Walk {
+    at: Instant,
+    streams: Vec<Vec<WalkEntry>>,
+    tombstones: BTreeMap<String, MessageId>,
+}
+
+struct WalkEntry {
+    first_id: MessageId,
+    start: Address,
+    located: Option<Location>,
+}
+
+impl Walk {
+    fn entries(&self) -> usize {
+        self.streams.iter().map(Vec::len).sum()
+    }
+}
+
+fn slice(
+    walk: &Walk,
+    resume: Option<(usize, Address)>,
+    batch: usize,
+) -> (Vec<Location>, BTreeSet<SegmentId>, Option<(usize, Address)>) {
+    let mut runs = Vec::new();
+    let mut uncovered = BTreeSet::new();
+    let mut last = None;
+    let mut stop = None;
+    'outer: for (slot, entries) in walk.streams.iter().enumerate() {
+        if resume.is_some_and(|(done, _)| done > slot) {
+            continue;
+        }
+        let at = resume.filter(|(done, _)| *done == slot).map(|(_, at)| at);
+        let from_id = at.and_then(|at| {
+            entries
+                .iter()
+                .find(|entry| entry.start == at)
+                .map(|entry| entry.first_id)
+        });
+        for entry in entries {
+            let behind = match from_id {
+                Some(id) => entry.first_id <= id,
+                None => at.is_some_and(|at| entry.start <= at),
+            };
+            if behind {
+                continue;
+            }
+            match &entry.located {
+                Some(location) => {
+                    if batch > 0 && runs.len() == batch {
+                        stop = last;
+                        break 'outer;
+                    }
+                    runs.push(location.clone());
+                    last = Some((slot, entry.start));
+                }
+                None => {
+                    uncovered.insert(entry.start.segment);
+                }
+            }
+        }
+    }
+    (runs, uncovered, stop)
+}
+
 struct Pending {
     messages: Vec<(String, Message)>,
     controls: Vec<Control>,
@@ -839,7 +935,7 @@ pub(crate) struct ParquetFile {
     pub(crate) bytes: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParquetInfo {
     pub segment: SegmentId,
     pub path: PathBuf,
@@ -920,6 +1016,8 @@ pub struct Engine<F: Fs> {
     fields: Fields,
     last_id: (u64, u16),
     cursor: Option<Cursor>,
+    walks: Vec<(u64, Walk)>,
+    walk_seq: u64,
     queue: VecDeque<Pending>,
     flight: Option<Flight>,
     tickets: BTreeMap<u64, Ticket>,
@@ -963,6 +1061,7 @@ pub struct Engine<F: Fs> {
     files: BTreeMap<PathBuf, FileInfo>,
     owner: BTreeMap<SegmentId, PathBuf>,
     parquet: BTreeMap<SegmentId, ParquetFile>,
+    parquet_by_stream: BTreeMap<String, BTreeSet<SegmentId>>,
     leases: BTreeMap<SegmentId, Vec<Weak<()>>>,
     pending: BTreeMap<PathBuf, SegmentId>,
     dirty: BTreeSet<SegmentId>,
@@ -1377,6 +1476,8 @@ impl<F: Fs + Clone> Engine<F> {
             fields: Fields::default(),
             last_id: floor,
             cursor: None,
+            walks: Vec::new(),
+            walk_seq: 0,
             queue: VecDeque::new(),
             flight: None,
             tickets: BTreeMap::new(),
@@ -1420,6 +1521,7 @@ impl<F: Fs + Clone> Engine<F> {
             files,
             owner: winners,
             parquet: BTreeMap::new(),
+            parquet_by_stream: BTreeMap::new(),
             leases: BTreeMap::new(),
             pending: BTreeMap::new(),
             dirty: BTreeSet::new(),
@@ -1534,7 +1636,7 @@ impl<F: Fs + Clone> Engine<F> {
                         self.dirty.insert(segment);
                         continue;
                     }
-                    self.parquet.insert(
+                    self.put_parquet(
                         segment,
                         ParquetFile {
                             path,
@@ -1978,6 +2080,9 @@ impl<F: Fs + Clone> Engine<F> {
             Command::Segments(reply) => {
                 reply.send(Ok(self.owner.keys().copied().collect())).ok();
             }
+            Command::Streamable(reply) => {
+                reply.send(Ok(self.streamable_now())).ok();
+            }
             Command::Streams(reply) => {
                 let streams = self
                     .core
@@ -1992,6 +2097,17 @@ impl<F: Fs + Clone> Engine<F> {
             }
             Command::Files { stream, reply } => {
                 reply.send(Ok(self.parquet_files(&stream))).ok();
+            }
+            Command::FilesMany { streams, reply } => {
+                let mut exists = BTreeMap::new();
+                let files = streams
+                    .into_iter()
+                    .map(|stream| {
+                        let listed = self.parquet_files_inner(&stream, &mut exists);
+                        (stream, listed)
+                    })
+                    .collect();
+                reply.send(Ok(files)).ok();
             }
             Command::Candidates {
                 streams,
@@ -2008,15 +2124,17 @@ impl<F: Fs + Clone> Engine<F> {
             }
             Command::Sealed(reply) => {
                 let sealed = self
-                    .owner
-                    .iter()
-                    .filter(|(id, path)| {
-                        **path == self.dir.join(segment_file_name(**id))
-                            && self.files.get(*path).is_some_and(|info| info.sealed)
+                    .streamable_now()
+                    .into_iter()
+                    .filter(|id| {
+                        let path = self.dir.join(segment_file_name(*id));
+                        self.files.get(&path).is_some_and(|info| info.sealed)
                     })
-                    .map(|(id, _)| *id)
                     .collect();
                 reply.send(Ok(sealed)).ok();
+            }
+            Command::Settling(reply) => {
+                reply.send(Ok(self.unconfirmed.len())).ok();
             }
             Command::Snapshot(reply) => {
                 let controls: Vec<Control> = self
@@ -2040,6 +2158,14 @@ impl<F: Fs + Clone> Engine<F> {
             }
             Command::Close => self.rx.close(),
         }
+    }
+
+    fn streamable_now(&self) -> Vec<SegmentId> {
+        self.owner
+            .iter()
+            .filter(|(id, path)| **path == self.dir.join(segment_file_name(**id)))
+            .map(|(id, _)| *id)
+            .collect()
     }
 
     fn blocks(&self, segment: SegmentId, from: u64) -> Result<Vec<(u64, Vec<u8>)>, Error> {
@@ -2520,24 +2646,24 @@ impl<F: Fs + Clone> Engine<F> {
     }
 
     pub async fn candidates(
-        &self,
+        &mut self,
         streams: Vec<String>,
         since_ms: u64,
         until_ms: u64,
         filter: Option<Filter>,
-        cursor: Option<(usize, Address)>,
+        cursor: Option<WalkCursor>,
         batch: usize,
     ) -> Result<Candidates, Error> {
         self.candidates_now(streams, since_ms, until_ms, filter, cursor, batch)
     }
 
     fn candidates_now(
-        &self,
+        &mut self,
         streams: Vec<String>,
         since_ms: u64,
         until_ms: u64,
         filter: Option<Filter>,
-        cursor: Option<(usize, Address)>,
+        cursor: Option<WalkCursor>,
         batch: usize,
     ) -> Result<Candidates, Error> {
         for stream in &streams {
@@ -2545,86 +2671,152 @@ impl<F: Fs + Clone> Engine<F> {
                 .then_some(())
                 .ok_or(Error::BadName)?;
         }
+        let now = Instant::now();
+        self.walks
+            .retain(|(_, walk)| now.duration_since(walk.at) < WALK_TTL);
+        let resume = cursor.map(|c| (c.slot, c.at));
+        let live = cursor.is_some_and(|c| c.walk == 0);
+        let found = cursor
+            .filter(|c| c.walk != 0)
+            .and_then(|c| self.walks.iter().position(|(id, _)| *id == c.walk));
+        let (walk, id, store) = match found {
+            Some(index) => {
+                let (id, walk) = self.walks.remove(index);
+                (walk, Some(id), true)
+            }
+            None => {
+                let walk = self.build_walk(&streams, since_ms, until_ms, filter.as_ref(), resume);
+                let store = !live && walk.entries() <= WALK_ENTRIES;
+                (walk, None, store)
+            }
+        };
+        let (runs, uncovered, stop) = match id {
+            Some(_) => slice(&walk, resume, batch),
+            None => slice(&walk, None, batch),
+        };
+        let tombstones = walk.tombstones.clone();
+        let next = match stop {
+            Some((slot, at)) => {
+                let id = match (id, store) {
+                    (Some(id), _) => Some(id),
+                    (None, true) => {
+                        self.walk_seq += 1;
+                        Some(self.walk_seq)
+                    }
+                    (None, false) => None,
+                };
+                self.store_walk(id, walk);
+                Some(WalkCursor {
+                    walk: id.unwrap_or(0),
+                    slot,
+                    at,
+                })
+            }
+            None => None,
+        };
+        Ok(Candidates {
+            runs,
+            uncovered: uncovered.into_iter().collect(),
+            next,
+            tombstones,
+        })
+    }
+
+    fn build_walk(
+        &self,
+        streams: &[String],
+        since_ms: u64,
+        until_ms: u64,
+        filter: Option<&Filter>,
+        resume: Option<(usize, Address)>,
+    ) -> Walk {
         let state = self.core.state();
         let mut tombstones = BTreeMap::new();
-        for stream in &streams {
+        for stream in streams {
             if let Some(up_to) = state.tombstone(stream) {
                 tombstones.insert(stream.clone(), up_to);
             }
         }
-        let mut runs = Vec::new();
-        let mut uncovered = BTreeSet::new();
-        let mut stop = None;
-        let mut more = false;
-        'outer: for (slot, stream) in streams.iter().enumerate() {
-            if cursor.as_ref().is_some_and(|(done, _)| *done > slot) {
+        let mut walk = Vec::with_capacity(streams.len());
+        for (slot, stream) in streams.iter().enumerate() {
+            if resume.is_some_and(|(done, _)| done > slot) {
+                walk.push(Vec::new());
                 continue;
             }
-            let resume = cursor
-                .as_ref()
-                .filter(|(done, _)| *done == slot)
-                .map(|(_, at)| *at);
-            let Some(starts) = state.streams.get(stream) else {
-                continue;
-            };
-            let from_id = resume
+            let at = resume.filter(|(done, _)| *done == slot).map(|(_, at)| at);
+            let from_id = at
                 .and_then(|at| state.chunks.get(&at))
                 .map(|chunk| chunk.first_id);
             let tombstone = state.tombstone(stream);
-            for (first_id, start) in starts {
-                let behind = match from_id {
-                    Some(id) => *first_id <= id,
-                    None => resume.is_some_and(|at| *start <= at),
-                };
-                if behind {
-                    continue;
-                }
-                let Some(chunk) = state.chunks.get(start) else {
-                    uncovered.insert(start.segment);
-                    continue;
-                };
-                let Some(last_id) = chunk
-                    .count
-                    .checked_sub(1)
-                    .and_then(|n| nth_id(chunk.first_id, n))
-                else {
-                    uncovered.insert(start.segment);
-                    continue;
-                };
-                if last_id.ms() < since_ms || first_id.ms() > until_ms {
-                    continue;
-                }
-                if tombstone.is_some_and(|up_to| last_id <= up_to) {
-                    continue;
-                }
-                if let Some(filter) = &filter
-                    && let Some(entry) = self.fields.get(start.segment, stream)
-                    && start.position <= entry.covered_to
-                    && filter.definitely_false(entry)
-                {
-                    continue;
-                }
-                if batch > 0 && runs.len() == batch {
-                    more = true;
-                    break 'outer;
-                }
-                match self.index.locate(*start) {
-                    Some(location) => {
-                        runs.push(location);
-                        stop = Some((slot, *start));
+            let mut entries = Vec::new();
+            if let Some(starts) = state.streams.get(stream) {
+                for (first_id, start) in starts {
+                    let behind = match from_id {
+                        Some(id) => *first_id <= id,
+                        None => at.is_some_and(|at| *start <= at),
+                    };
+                    if behind {
+                        continue;
                     }
-                    None => {
-                        uncovered.insert(start.segment);
+                    let Some(chunk) = state.chunks.get(start) else {
+                        entries.push(WalkEntry {
+                            first_id: *first_id,
+                            start: *start,
+                            located: None,
+                        });
+                        continue;
+                    };
+                    let Some(last_id) = chunk
+                        .count
+                        .checked_sub(1)
+                        .and_then(|n| nth_id(chunk.first_id, n))
+                    else {
+                        entries.push(WalkEntry {
+                            first_id: *first_id,
+                            start: *start,
+                            located: None,
+                        });
+                        continue;
+                    };
+                    if last_id.ms() < since_ms || first_id.ms() > until_ms {
+                        continue;
                     }
+                    if tombstone.is_some_and(|up_to| last_id <= up_to) {
+                        continue;
+                    }
+                    if let Some(filter) = filter
+                        && let Some(entry) = self.fields.get(start.segment, stream)
+                        && start.position <= entry.covered_to
+                        && filter.definitely_false(entry)
+                    {
+                        continue;
+                    }
+                    entries.push(WalkEntry {
+                        first_id: *first_id,
+                        start: *start,
+                        located: self.index.locate(*start),
+                    });
                 }
             }
+            walk.push(entries);
         }
-        Ok(Candidates {
-            runs,
-            uncovered: uncovered.into_iter().collect(),
-            next: if more { stop } else { None },
+        Walk {
+            at: Instant::now(),
+            streams: walk,
             tombstones,
-        })
+        }
+    }
+
+    fn store_walk(&mut self, id: Option<u64>, walk: Walk) {
+        let Some(id) = id else {
+            return;
+        };
+        if self.walks.len() >= WALKS
+            && let Some(oldest) = (0..self.walks.len()).min_by_key(|i| self.walks[*i].1.at)
+        {
+            self.walks.remove(oldest);
+        }
+        self.walks.push((id, walk));
     }
 
     fn settle(&mut self, receipt: Receipt, by: SettleBy, reply: Reply<()>) {
@@ -2746,17 +2938,18 @@ impl<F: Fs + Clone> Engine<F> {
         };
         let pair = (stream.clone(), message);
         let longest = "g".repeat(names::MAX_NAME_BYTES);
-        if !names::system_publishable(&stream)
-            || self.floor
-            || request_len(std::slice::from_ref(&pair), &[]) > BLOCK_CAP
+        if !names::system_publishable(&stream) {
+            reply.send(Err(Error::BadName)).ok();
+            return;
+        }
+        if self.floor {
+            reply.send(Err(Error::NoSpace)).ok();
+            return;
+        }
+        if request_len(std::slice::from_ref(&pair), &[]) > BLOCK_CAP
             || !dead_copy_fits(&stream, &pair.1, &longest)
         {
-            let error = if self.floor {
-                Error::NoSpace
-            } else {
-                Error::TooLarge
-            };
-            reply.send(Err(error)).ok();
+            reply.send(Err(Error::TooLarge)).ok();
             return;
         }
         let settled = match &by {
@@ -3441,7 +3634,7 @@ impl<F: Fs + Clone> Engine<F> {
         let lost: Vec<SegmentId> = self.led.difference(&segments).copied().collect();
         self.led = segments.clone();
         for segment in lost {
-            if let Some(file) = self.parquet.remove(&segment) {
+            if let Some(file) = self.take_parquet(&segment) {
                 self.retire(segment, file.path);
             }
             for leased in self.leased.values_mut() {
@@ -3863,7 +4056,7 @@ impl<F: Fs + Clone> Engine<F> {
             .map(|(segment, path, _, _)| (*segment, path.as_path()))
             .collect();
         for segment in &held {
-            let Some(old) = self.parquet.remove(segment) else {
+            let Some(old) = self.take_parquet(segment) else {
                 continue;
             };
             if new_paths.get(segment).copied() != Some(old.path.as_path()) {
@@ -3889,7 +4082,7 @@ impl<F: Fs + Clone> Engine<F> {
                 .open(&path)
                 .and_then(|file| file.size())
                 .unwrap_or(0);
-            self.parquet.insert(
+            self.put_parquet(
                 segment,
                 ParquetFile {
                     path,
@@ -3921,7 +4114,7 @@ impl<F: Fs + Clone> Engine<F> {
     fn deleted(&mut self, path: &Path, lost: &[SegmentId]) {
         self.files.remove(path);
         for segment in lost {
-            if let Some(file) = self.parquet.remove(segment) {
+            if let Some(file) = self.take_parquet(segment) {
                 self.retire(*segment, file.path);
             }
             self.dirty.remove(segment);
@@ -4022,13 +4215,80 @@ impl<F: Fs + Clone> Engine<F> {
         stats
     }
 
+    fn put_parquet(&mut self, segment: SegmentId, file: ParquetFile) {
+        self.take_parquet(&segment);
+        for stream in file.stats.streams.keys() {
+            self.parquet_by_stream
+                .entry(stream.clone())
+                .or_default()
+                .insert(segment);
+        }
+        self.parquet.insert(segment, file);
+    }
+
+    fn take_parquet(&mut self, segment: &SegmentId) -> Option<ParquetFile> {
+        let file = self.parquet.remove(segment)?;
+        for stream in file.stats.streams.keys() {
+            if let Some(segments) = self.parquet_by_stream.get_mut(stream) {
+                segments.remove(segment);
+                if segments.is_empty() {
+                    self.parquet_by_stream.remove(stream);
+                }
+            }
+        }
+        Some(file)
+    }
+
+    #[cfg(test)]
+    fn check_index(&self) {
+        for (stream, segments) in &self.parquet_by_stream {
+            assert!(
+                !segments.is_empty(),
+                "the stream index left an empty set for {stream}"
+            );
+            for segment in segments {
+                let file = self
+                    .parquet
+                    .get(segment)
+                    .expect("an indexed segment is not mapped");
+                assert!(
+                    file.stats.streams.contains_key(stream),
+                    "an indexed stream is missing from the file"
+                );
+            }
+        }
+        for (segment, file) in &self.parquet {
+            for stream in file.stats.streams.keys() {
+                let indexed = self
+                    .parquet_by_stream
+                    .get(stream)
+                    .is_some_and(|segments| segments.contains(segment));
+                assert!(indexed, "a file stream is not indexed");
+            }
+        }
+    }
+
     fn parquet_files(&self, stream: &str) -> Vec<ParquetInfo> {
+        self.parquet_files_inner(stream, &mut BTreeMap::new())
+    }
+
+    fn parquet_files_inner(
+        &self,
+        stream: &str,
+        exists: &mut BTreeMap<PathBuf, bool>,
+    ) -> Vec<ParquetInfo> {
         let up_to = self.core.state().tombstone(stream);
         let mut files = Vec::new();
-        for (segment, file) in &self.parquet {
+        let Some(segments) = self.parquet_by_stream.get(stream) else {
+            return files;
+        };
+        for segment in segments {
             if self.dirty.contains(segment) {
                 continue;
             }
+            let Some(file) = self.parquet.get(segment) else {
+                continue;
+            };
             let Some(stream_stats) = file.stats.streams.get(stream) else {
                 continue;
             };
@@ -4039,7 +4299,10 @@ impl<F: Fs + Clone> Engine<F> {
                 .max_id
                 .as_deref()
                 .and_then(|text| text.parse::<MessageId>().ok());
-            if self.fs.open(&file.path).is_err() {
+            let present = *exists
+                .entry(file.path.clone())
+                .or_insert_with(|| self.fs.exists(&file.path));
+            if !present {
                 continue;
             }
             files.push(ParquetInfo {
@@ -4303,7 +4566,8 @@ fn encode_at(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fs::RealFs;
+    use crate::fs::{RealFile, RealFs};
+    use std::sync::Mutex;
     use verdandi_core::bounds::Kind;
     use verdandi_query::writer::{LeafStats, Row, Stats, StreamStats, Written, write};
 
@@ -5008,6 +5272,7 @@ mod tests {
                 max: Scalar::Int(9)
             }
         );
+        engine.check_index();
     }
 
     #[test]
@@ -5022,7 +5287,7 @@ mod tests {
         };
         let old_path = tmp.path().join("pq-1-7-0000000000000001.parquet");
         std::fs::write(&old_path, b"old").expect("write old parquet");
-        engine.parquet.insert(
+        engine.put_parquet(
             segment,
             ParquetFile {
                 path: old_path.clone(),
@@ -5050,6 +5315,7 @@ mod tests {
         });
         assert!(!engine.parquet.contains_key(&segment));
         assert!(!old_path.exists());
+        engine.check_index();
     }
 
     #[test]
@@ -5066,7 +5332,7 @@ mod tests {
         let new_path = tmp.path().join("pq-1-7-0000000000000002.parquet");
         std::fs::write(&old_path, b"old").expect("write old parquet");
         std::fs::write(&new_path, b"new").expect("write new parquet");
-        engine.parquet.insert(
+        engine.put_parquet(
             segment,
             ParquetFile {
                 path: old_path.clone(),
@@ -5097,6 +5363,7 @@ mod tests {
         assert_eq!(held.epoch, 2);
         assert!(!old_path.exists());
         assert!(new_path.exists());
+        engine.check_index();
     }
 
     fn stats_for(
@@ -5133,8 +5400,8 @@ mod tests {
         }
     }
 
-    fn install_written(
-        engine: &mut Engine<RealFs>,
+    fn install_written<F: Fs + Clone>(
+        engine: &mut Engine<F>,
         dir: &Path,
         segment: SegmentId,
         written: Written,
@@ -5241,6 +5508,7 @@ mod tests {
             Some(1)
         );
         assert!(engine.dirty.is_empty());
+        engine.check_index();
     }
 
     #[test]
@@ -5264,6 +5532,7 @@ mod tests {
         engine.recover_parquet();
         assert!(!engine.parquet.contains_key(&segment));
         assert!(engine.dirty.contains(&segment));
+        engine.check_index();
     }
 
     #[test]
@@ -5281,6 +5550,7 @@ mod tests {
         engine.recover_parquet();
         assert!(!engine.parquet.contains_key(&segment));
         assert!(engine.dirty.contains(&segment));
+        engine.check_index();
     }
 
     #[test]
@@ -5297,6 +5567,7 @@ mod tests {
         engine.recover_parquet();
         assert!(!engine.parquet.contains_key(&segment));
         assert!(engine.dirty.contains(&segment));
+        engine.check_index();
     }
 
     #[test]
@@ -5320,6 +5591,7 @@ mod tests {
         assert!(valid.exists(), "the valid parquet file is gone");
         assert!(!stale.exists(), "the stale parquet file stays");
         assert!(!temp.exists(), "the temp file stays");
+        engine.check_index();
     }
 
     #[test]
@@ -5336,6 +5608,7 @@ mod tests {
         engine.recover_parquet();
         engine.sweep_parquet();
         assert!(!path.exists(), "the orphan parquet file stays");
+        engine.check_index();
     }
 
     #[test]
@@ -5366,7 +5639,7 @@ mod tests {
             incarnation: 1,
             seq: 7,
         };
-        engine.parquet.insert(
+        engine.put_parquet(
             segment,
             ParquetFile {
                 path: tmp.path().join("pq-1-7.parquet"),
@@ -5382,6 +5655,7 @@ mod tests {
         assert!(engine.dirty.contains(&segment));
         assert!(engine.pass_due);
         assert!(engine.schema_stats("s").covered.is_empty());
+        engine.check_index();
     }
 
     #[test]
@@ -5395,7 +5669,7 @@ mod tests {
             seq: 7,
         };
         let path = tmp.path().join("cmp-0000000000000001.vdl");
-        engine.parquet.insert(
+        engine.put_parquet(
             segment,
             ParquetFile {
                 path: tmp.path().join("pq-1-7.parquet"),
@@ -5410,6 +5684,7 @@ mod tests {
         engine.deleted(&path, &[segment]);
         assert!(!engine.parquet.contains_key(&segment));
         assert!(!engine.dirty.contains(&segment));
+        engine.check_index();
     }
 
     #[test]
@@ -5425,7 +5700,7 @@ mod tests {
         let epoch = 8;
         let path = parquet_peer(tmp.path(), segment, epoch);
         let cmp = own_segment(&mut engine, tmp.path(), segment, epoch);
-        engine.parquet.insert(
+        engine.put_parquet(
             segment,
             ParquetFile {
                 path: path.clone(),
@@ -5452,6 +5727,7 @@ mod tests {
         engine.retry_pending();
         assert!(!path.exists(), "the released parquet file stays");
         assert!(engine.pending.is_empty(), "the pending path stays");
+        engine.check_index();
     }
 
     #[test]
@@ -5467,7 +5743,7 @@ mod tests {
         let epoch = 8;
         let path = parquet_peer(tmp.path(), segment, epoch);
         let cmp = own_segment(&mut engine, tmp.path(), segment, epoch);
-        engine.parquet.insert(
+        engine.put_parquet(
             segment,
             ParquetFile {
                 path: path.clone(),
@@ -5494,6 +5770,7 @@ mod tests {
         engine.retry_pending();
         assert!(!path.exists(), "the released parquet file stays");
         assert!(engine.pending.is_empty(), "the pending path stays");
+        engine.check_index();
     }
 
     #[test]
@@ -5521,6 +5798,7 @@ mod tests {
         assert_eq!(leaf.present, 2);
         assert_eq!(leaf.nulls, 0);
         assert_eq!(leaf.types, BTreeSet::from(["number".to_owned()]));
+        engine.check_index();
     }
 
     #[test]
@@ -5561,6 +5839,7 @@ mod tests {
         assert!(stats.covered.is_empty());
         assert_eq!(stats.messages, 0);
         assert_eq!(stats.as_of, None);
+        engine.check_index();
     }
 
     #[test]
@@ -5600,6 +5879,7 @@ mod tests {
             info.kinds,
             BTreeMap::from([("v_0".to_owned(), "int64".to_owned())])
         );
+        engine.check_index();
     }
 
     #[test]
@@ -5625,6 +5905,7 @@ mod tests {
         );
         engine.dirty.insert(segment);
         assert!(engine.parquet_files("s").is_empty());
+        engine.check_index();
     }
 
     #[test]
@@ -5657,6 +5938,269 @@ mod tests {
             },
         );
         assert!(engine.parquet_files("s").is_empty());
+        engine.check_index();
+    }
+
+    #[test]
+    fn the_stream_index_maps_each_stream_to_its_segments() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (_rt, mut engine) = opened(tmp.path());
+        let a1 = SegmentId {
+            incarnation: 1,
+            seq: 1,
+        };
+        let a2 = SegmentId {
+            incarnation: 1,
+            seq: 2,
+        };
+        let b1 = SegmentId {
+            incarnation: 1,
+            seq: 3,
+        };
+        let b2 = SegmentId {
+            incarnation: 1,
+            seq: 4,
+        };
+        for segment in [a1, a2] {
+            install_written(
+                &mut engine,
+                tmp.path(),
+                segment,
+                written(stats_for("a", 2, None, None)),
+            );
+        }
+        for segment in [b1, b2] {
+            install_written(
+                &mut engine,
+                tmp.path(),
+                segment,
+                written(stats_for("b", 2, None, None)),
+            );
+        }
+        let listed = |engine: &Engine<RealFs>, stream: &str| -> Vec<SegmentId> {
+            engine
+                .parquet_files(stream)
+                .into_iter()
+                .map(|info| info.segment)
+                .collect()
+        };
+        assert_eq!(listed(&engine, "a"), vec![a1, a2]);
+        assert_eq!(listed(&engine, "b"), vec![b1, b2]);
+        assert_eq!(
+            engine.parquet_by_stream.get("a").cloned(),
+            Some(BTreeSet::from([a1, a2]))
+        );
+        engine.take_parquet(&a1);
+        assert_eq!(listed(&engine, "a"), vec![a2]);
+        assert_eq!(listed(&engine, "b"), vec![b1, b2]);
+        assert_eq!(
+            engine.parquet_by_stream.get("b").cloned(),
+            Some(BTreeSet::from([b1, b2]))
+        );
+        engine.check_index();
+    }
+
+    #[test]
+    fn parquet_files_reads_the_stream_index_only() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (_rt, mut engine) = opened(tmp.path());
+        let indexed = SegmentId {
+            incarnation: 2,
+            seq: 1,
+        };
+        let unindexed = SegmentId {
+            incarnation: 2,
+            seq: 2,
+        };
+        install_written(
+            &mut engine,
+            tmp.path(),
+            indexed,
+            written(stats_for("a", 2, None, None)),
+        );
+        let path = tmp.path().join("pq-unindexed.parquet");
+        std::fs::write(&path, b"abc").expect("write parquet");
+        engine.parquet.insert(
+            unindexed,
+            ParquetFile {
+                path,
+                epoch: 1,
+                stats: stats_for("a", 2, None, None),
+                fields: BTreeMap::new(),
+                kinds: BTreeMap::new(),
+                bytes: 3,
+            },
+        );
+        let listed: Vec<SegmentId> = engine
+            .parquet_files("a")
+            .into_iter()
+            .map(|info| info.segment)
+            .collect();
+        assert_eq!(listed, vec![indexed]);
+        engine.parquet.remove(&unindexed);
+        engine.check_index();
+    }
+
+    #[derive(Clone)]
+    struct CountingFs {
+        inner: RealFs,
+        counts: Arc<Mutex<BTreeMap<PathBuf, u64>>>,
+    }
+
+    impl CountingFs {
+        fn new() -> CountingFs {
+            CountingFs {
+                inner: RealFs,
+                counts: Arc::new(Mutex::new(BTreeMap::new())),
+            }
+        }
+
+        fn count(&self, path: &Path) -> u64 {
+            self.counts
+                .lock()
+                .expect("the exists counter")
+                .get(path)
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+
+    impl Fs for CountingFs {
+        type File = RealFile;
+
+        fn create(&self, path: &Path) -> std::io::Result<RealFile> {
+            self.inner.create(path)
+        }
+
+        fn open(&self, path: &Path) -> std::io::Result<RealFile> {
+            self.inner.open(path)
+        }
+
+        fn exists(&self, path: &Path) -> bool {
+            *self
+                .counts
+                .lock()
+                .expect("the exists counter")
+                .entry(path.to_path_buf())
+                .or_default() += 1;
+            self.inner.exists(path)
+        }
+
+        fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+            self.inner.sync_dir(dir)
+        }
+
+        fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            self.inner.rename(from, to)
+        }
+
+        fn remove(&self, path: &Path) -> std::io::Result<()> {
+            self.inner.remove(path)
+        }
+
+        fn list(&self, dir: &Path) -> std::io::Result<Vec<String>> {
+            self.inner.list(dir)
+        }
+
+        fn statfs(&self, path: &Path) -> std::io::Result<FsStat> {
+            self.inner.statfs(path)
+        }
+    }
+
+    #[test]
+    fn parquet_files_many_stats_each_path_once() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let rt = runtime();
+        let fs = CountingFs::new();
+        let (mut engine, handle) = rt
+            .block_on(Engine::open(
+                fs.clone(),
+                tmp.path(),
+                Arc::new(TestClock::new(1_000)),
+                Box::new(OsRandom),
+            ))
+            .expect("open");
+        let mapped = SegmentId {
+            incarnation: 1,
+            seq: 1,
+        };
+        let mut stats = stats_for("a", 2, None, None);
+        stats.streams.insert(
+            "b".to_owned(),
+            StreamStats {
+                messages: 3,
+                leaves: BTreeMap::from([(
+                    "value.n".to_owned(),
+                    LeafStats {
+                        present: 3,
+                        nulls: 0,
+                        types: vec!["number".to_owned()],
+                    },
+                )]),
+                max_id: None,
+                tombstone: None,
+            },
+        );
+        let path = install_written(&mut engine, tmp.path(), mapped, written(stats));
+        let task = rt.spawn(engine.run());
+        rt.block_on(async {
+            let many = handle
+                .parquet_files_many(vec!["a".to_owned(), "b".to_owned()])
+                .await
+                .expect("many");
+            assert_eq!(many.get("a").map(Vec::len), Some(1));
+            assert_eq!(many.get("b").map(Vec::len), Some(1));
+        });
+        assert_eq!(fs.count(&path), 1);
+        stop(&rt, handle, task).expect("clean stop");
+    }
+
+    #[test]
+    fn parquet_files_many_matches_the_single_calls() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let rt = runtime();
+        let (mut engine, handle) = rt
+            .block_on(Engine::open(
+                RealFs,
+                tmp.path(),
+                Arc::new(TestClock::new(1_000)),
+                Box::new(OsRandom),
+            ))
+            .expect("open");
+        let mapped = SegmentId {
+            incarnation: 1,
+            seq: 1,
+        };
+        install_written(
+            &mut engine,
+            tmp.path(),
+            mapped,
+            written(stats_for("a", 2, None, None)),
+        );
+        let task = rt.spawn(engine.run());
+        rt.block_on(async {
+            let many = handle
+                .parquet_files_many(vec!["a".to_owned(), "b".to_owned(), "a".to_owned()])
+                .await
+                .expect("many");
+            let mut single = BTreeMap::new();
+            for stream in ["a", "b"] {
+                single.insert(
+                    stream.to_owned(),
+                    handle.parquet_files(stream).await.expect("single"),
+                );
+            }
+            assert_eq!(many, single);
+        });
+        stop(&rt, handle, task).expect("clean stop");
     }
 
     #[test]
@@ -5836,7 +6380,7 @@ mod tests {
         );
     }
 
-    async fn all(engine: &Engine<RealFs>, batch: usize) -> Candidates {
+    async fn all(engine: &mut Engine<RealFs>, batch: usize) -> Candidates {
         engine
             .candidates(vec!["s".to_owned()], 0, u64::MAX, None, None, batch)
             .await
@@ -5934,7 +6478,7 @@ mod tests {
             1,
             0,
         );
-        let found = rt.block_on(all(&engine, 10));
+        let found = rt.block_on(all(&mut engine, 10));
         let segments: Vec<SegmentId> = found.runs.iter().map(|l| l.start.segment).collect();
         assert_eq!(segments, [old.segment, new.segment]);
     }
@@ -6028,13 +6572,14 @@ mod tests {
             1,
             0,
         );
-        let one = rt.block_on(all(&engine, 1));
+        let one = rt.block_on(all(&mut engine, 1));
         assert_eq!(one.runs.len(), 1);
         assert_eq!(one.runs[0].start, first);
-        assert_eq!(one.next, Some((0, first)));
+        assert_eq!(one.next.map(|c| (c.slot, c.at)), Some((0, first)));
         engine.index.remove(second);
+        let cursor = one.next.map(|c| WalkCursor { walk: 0, ..c });
         let two = rt
-            .block_on(engine.candidates(vec!["s".to_owned()], 0, u64::MAX, None, one.next, 10))
+            .block_on(engine.candidates(vec!["s".to_owned()], 0, u64::MAX, None, cursor, 10))
             .expect("candidates");
         assert!(two.runs.is_empty(), "the dropped run is not read");
         assert_eq!(two.uncovered, vec![second.segment]);
@@ -6083,16 +6628,247 @@ mod tests {
             1,
             0,
         );
-        let one = rt.block_on(all(&engine, 2));
+        let one = rt.block_on(all(&mut engine, 2));
         let starts: Vec<Address> = one.runs.iter().map(|l| l.start).collect();
         assert_eq!(starts, [first, second]);
-        assert_eq!(one.next, Some((0, second)));
+        assert_eq!(one.next.map(|c| (c.slot, c.at)), Some((0, second)));
         let two = rt
             .block_on(engine.candidates(vec!["s".to_owned()], 0, u64::MAX, None, one.next, 2))
             .expect("candidates");
         let starts: Vec<Address> = two.runs.iter().map(|l| l.start).collect();
         assert_eq!(starts, [third]);
         assert_eq!(two.next, None);
+    }
+
+    #[test]
+    fn a_tombstone_between_batches_does_not_remove_the_walks_remaining_runs() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (rt, mut engine) = opened(tmp.path());
+        let first = install(
+            &mut engine,
+            tmp.path(),
+            "s",
+            SegmentId {
+                incarnation: 1,
+                seq: 1,
+            },
+            MessageId::new(1_000, 1, 0).expect("id"),
+            1,
+            0,
+        );
+        let second = install(
+            &mut engine,
+            tmp.path(),
+            "s",
+            SegmentId {
+                incarnation: 1,
+                seq: 2,
+            },
+            MessageId::new(2_000, 1, 0).expect("id"),
+            1,
+            0,
+        );
+        let one = rt
+            .block_on(engine.candidates(vec!["s".to_owned()], 0, u64::MAX, None, None, 1))
+            .expect("candidates");
+        assert_eq!(one.runs.len(), 1);
+        assert_eq!(one.runs[0].start, first);
+        engine.core.apply(
+            Record::Tombstone {
+                stream: "s".to_owned(),
+                up_to: MessageId::new(2_000, 1, 0).expect("id"),
+            },
+            2_000,
+        );
+        let two = rt
+            .block_on(engine.candidates(vec!["s".to_owned()], 0, u64::MAX, None, one.next, 1))
+            .expect("candidates");
+        assert_eq!(two.runs.len(), 1, "the walk keeps its own snapshot");
+        assert_eq!(two.runs[0].start, second);
+        assert_eq!(two.next, None);
+    }
+
+    #[test]
+    fn a_fresh_walk_after_a_tombstone_returns_no_runs() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (rt, mut engine) = opened(tmp.path());
+        install(
+            &mut engine,
+            tmp.path(),
+            "s",
+            SegmentId {
+                incarnation: 1,
+                seq: 1,
+            },
+            MessageId::new(1_000, 1, 0).expect("id"),
+            1,
+            0,
+        );
+        install(
+            &mut engine,
+            tmp.path(),
+            "s",
+            SegmentId {
+                incarnation: 1,
+                seq: 2,
+            },
+            MessageId::new(2_000, 1, 0).expect("id"),
+            1,
+            0,
+        );
+        engine.core.apply(
+            Record::Tombstone {
+                stream: "s".to_owned(),
+                up_to: MessageId::new(2_000, 1, 0).expect("id"),
+            },
+            2_000,
+        );
+        let found = rt
+            .block_on(engine.candidates(vec!["s".to_owned()], 0, u64::MAX, None, None, 1))
+            .expect("candidates");
+        assert!(found.runs.is_empty());
+        assert!(found.uncovered.is_empty());
+        assert_eq!(found.next, None);
+    }
+
+    #[test]
+    fn an_unknown_walk_id_resumes_and_answers() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (rt, mut engine) = opened(tmp.path());
+        let first = install(
+            &mut engine,
+            tmp.path(),
+            "s",
+            SegmentId {
+                incarnation: 1,
+                seq: 1,
+            },
+            MessageId::new(1_000, 1, 0).expect("id"),
+            1,
+            0,
+        );
+        let second = install(
+            &mut engine,
+            tmp.path(),
+            "s",
+            SegmentId {
+                incarnation: 1,
+                seq: 2,
+            },
+            MessageId::new(2_000, 1, 0).expect("id"),
+            1,
+            0,
+        );
+        let third = install(
+            &mut engine,
+            tmp.path(),
+            "s",
+            SegmentId {
+                incarnation: 1,
+                seq: 3,
+            },
+            MessageId::new(3_000, 1, 0).expect("id"),
+            1,
+            0,
+        );
+        let one = rt.block_on(all(&mut engine, 1));
+        assert_eq!(one.runs[0].start, first);
+        let next = one.next.expect("a cursor");
+        let found = rt
+            .block_on(engine.candidates(
+                vec!["s".to_owned()],
+                0,
+                u64::MAX,
+                None,
+                Some(WalkCursor {
+                    walk: 9999,
+                    slot: next.slot,
+                    at: next.at,
+                }),
+                1,
+            ))
+            .expect("candidates");
+        assert_eq!(found.runs.len(), 1);
+        assert_eq!(found.runs[0].start, second);
+        let next = found.next.expect("a fresh walk");
+        assert_ne!(next.walk, 0);
+        let last = rt
+            .block_on(engine.candidates(vec!["s".to_owned()], 0, u64::MAX, None, Some(next), 1))
+            .expect("candidates");
+        assert_eq!(last.runs.len(), 1);
+        assert_eq!(last.runs[0].start, third);
+        assert_eq!(last.next, None);
+    }
+
+    #[test]
+    fn a_rebuilt_walk_skips_the_slots_the_cursor_passed() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (rt, mut engine) = opened(tmp.path());
+        let first = install(
+            &mut engine,
+            tmp.path(),
+            "s",
+            SegmentId {
+                incarnation: 1,
+                seq: 1,
+            },
+            MessageId::new(1_000, 1, 0).expect("id"),
+            1,
+            0,
+        );
+        let second = install(
+            &mut engine,
+            tmp.path(),
+            "t",
+            SegmentId {
+                incarnation: 1,
+                seq: 2,
+            },
+            MessageId::new(2_000, 1, 0).expect("id"),
+            1,
+            0,
+        );
+        let third = install(
+            &mut engine,
+            tmp.path(),
+            "u",
+            SegmentId {
+                incarnation: 1,
+                seq: 3,
+            },
+            MessageId::new(3_000, 1, 0).expect("id"),
+            1,
+            0,
+        );
+        let streams = vec!["s".to_owned(), "t".to_owned(), "u".to_owned()];
+        let one = rt
+            .block_on(engine.candidates(streams.clone(), 0, u64::MAX, None, None, 2))
+            .expect("candidates");
+        let starts: Vec<Address> = one.runs.iter().map(|l| l.start).collect();
+        assert_eq!(starts, [first, second]);
+        let next = one.next.expect("a cursor");
+        assert_eq!(next.slot, 1);
+        let found = rt
+            .block_on(engine.candidates(
+                streams,
+                0,
+                u64::MAX,
+                None,
+                Some(WalkCursor { walk: 9999, ..next }),
+                2,
+            ))
+            .expect("candidates");
+        let starts: Vec<Address> = found.runs.iter().map(|l| l.start).collect();
+        assert_eq!(starts, [third]);
+        assert_eq!(found.next, None);
     }
 
     #[test]
@@ -6133,7 +6909,7 @@ mod tests {
         let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
         std::fs::create_dir_all(&scratch).expect("scratch dir");
         let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
-        let (rt, engine) = opened(tmp.path());
+        let (rt, mut engine) = opened(tmp.path());
         let refused = rt.block_on(engine.candidates(
             vec!["bad name".to_owned()],
             0,
@@ -6193,7 +6969,10 @@ mod tests {
         let starts =
             |found: &Candidates| -> Vec<Address> { found.runs.iter().map(|l| l.start).collect() };
         assert_eq!(starts(&direct), starts(&via_handle));
-        assert_eq!(direct.next, via_handle.next);
+        assert_eq!(
+            direct.next.map(|c| (c.slot, c.at)),
+            via_handle.next.map(|c| (c.slot, c.at))
+        );
         assert_eq!(direct.uncovered, via_handle.uncovered);
         assert_eq!(direct.tombstones, via_handle.tombstones);
         stop(&rt, handle, task).expect("clean stop");
@@ -6291,6 +7070,34 @@ mod tests {
             handle.publish(vec![message], None).await.expect("publish");
             let streams = handle.streams().await.expect("streams");
             assert_eq!(streams, vec!["s".to_owned()]);
+        });
+        stop(&rt, handle, task).expect("clean stop");
+    }
+
+    #[test]
+    fn settling_counts_a_held_write_and_returns_to_zero() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let rt = runtime();
+        let (mut engine, handle) = rt
+            .block_on(Engine::open(
+                RealFs,
+                tmp.path(),
+                Arc::new(TestClock::new(1_000)),
+                Box::new(OsRandom),
+            ))
+            .expect("open");
+        let segment = SegmentId {
+            incarnation: 1,
+            seq: 1,
+        };
+        engine.unconfirmed.insert((segment, 0), Vec::new());
+        let task = rt.spawn(engine.run());
+        rt.block_on(async {
+            assert_eq!(handle.settling().await, Ok(1), "a write is held");
+            handle.confirm(segment, 0, 1).await.expect("confirm");
+            assert_eq!(handle.settling().await, Ok(0), "the write is confirmed");
         });
         stop(&rt, handle, task).expect("clean stop");
     }

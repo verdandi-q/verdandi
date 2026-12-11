@@ -1,13 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::ops::Bound;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Extension, Query, State};
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -31,6 +34,7 @@ use crate::{Cluster, Node, ready};
 
 static SCANS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(2)));
 const SCAN_DEADLINE: Duration = Duration::from_secs(5);
+const REASK: Duration = Duration::from_secs(6);
 const BATCH: usize = 64;
 
 const FILTER_GRAMMAR: &str = r#"the filter grammar: comparisons such as value.total > 100, joined by and, or, not and parentheses; ~ means contains"#;
@@ -255,6 +259,7 @@ pub(crate) async fn aggregate(
     }
     let horizon = aggregate::horizon(&local, &peers, granted);
     let bound = as_of_bound(work.as_of, horizon);
+    let mut stale = 0usize;
     if let Some(bound) = bound {
         let local_above = aggregate::kept(&local.segments, granted)
             && local
@@ -262,35 +267,35 @@ pub(crate) async fn aggregate(
                 .as_deref()
                 .and_then(|text| text.parse::<MessageId>().ok())
                 .is_some_and(|id| id > bound);
-        let peer_above = peers.iter().any(|(_, peer)| {
-            peer.as_of
-                .as_deref()
-                .and_then(|text| text.parse::<MessageId>().ok())
-                .is_some_and(|id| id > bound)
-        });
+        let peer_above = peers.iter().any(|(_, peer)| above(peer, bound));
         if local_above || peer_above {
             if local_above {
                 let capped = Work {
                     as_of: Some(bound),
                     ..work.clone()
                 };
-                local = run_local(capped).await?;
+                let (kept, lost) = refill(local, run_local(capped)).await;
+                local = kept;
+                stale = lost;
             }
             if let Some(route) = route {
                 let capped_path = hop_path(uri, work.since_ms, work.until_ms, Some(bound));
+                let asks = peers
+                    .iter()
+                    .filter(|(_, peer)| above(peer, bound))
+                    .map(|(id, _)| (*id, route.ask_one(*id, &capped_path)))
+                    .collect();
+                let mut answered: BTreeMap<u64, Option<Bytes>> =
+                    reasked(asks).await.into_iter().collect();
                 let mut bounded = Vec::with_capacity(peers.len());
                 for (id, peer) in peers {
-                    let peer_as_of = peer
-                        .as_of
-                        .as_deref()
-                        .and_then(|text| text.parse::<MessageId>().ok());
-                    if peer_as_of.is_some_and(|time| time > bound) {
-                        match route.ask_one(id, &capped_path).await {
-                            Some(body) => match aggregate::peer(Some(&body)) {
+                    if above(&peer, bound) {
+                        match answered.remove(&id) {
+                            Some(Some(body)) => match aggregate::peer(Some(&body)) {
                                 Some(peer) => bounded.push((id, peer)),
                                 None => failed_peers += 1,
                             },
-                            None => failed_peers += 1,
+                            _ => failed_peers += 1,
                         }
                     } else {
                         bounded.push((id, peer));
@@ -305,7 +310,39 @@ pub(crate) async fn aggregate(
         as_of: bound,
         ..work
     };
-    aggregate::answer(local, peers, failed_peers, &work, granted).map(aggregate::Outcome::Reply)
+    aggregate::answer(local, peers, failed_peers, stale, &work, granted)
+        .map(aggregate::Outcome::Reply)
+}
+
+fn above(peer: &aggregate::PeerAgg, bound: MessageId) -> bool {
+    peer.as_of
+        .as_deref()
+        .and_then(|text| text.parse::<MessageId>().ok())
+        .is_some_and(|id| id > bound)
+}
+
+async fn refill<F>(first: aggregate::Local, run: F) -> (aggregate::Local, usize)
+where
+    F: Future<Output = Result<aggregate::Local, Fail>>,
+{
+    match run.await {
+        Ok(local) => (local, 0),
+        Err(_) => (first, 1),
+    }
+}
+
+async fn reasked<F>(asks: Vec<(u64, F)>) -> Vec<(u64, Option<Bytes>)>
+where
+    F: Future<Output = Option<Bytes>>,
+{
+    let deadline = Instant::now() + REASK;
+    join_all(asks.into_iter().map(|(id, ask)| async move {
+        (
+            id,
+            tokio::time::timeout_at(deadline, ask).await.ok().flatten(),
+        )
+    }))
+    .await
 }
 
 fn as_of_bound(request: Option<MessageId>, horizon: Option<MessageId>) -> Option<MessageId> {
@@ -1212,6 +1249,86 @@ mod tests {
         let merged = merge(local, Vec::new(), &|_| true, 10).unwrap();
         assert_eq!(ids(&merged), [first.to_string(), second.to_string()]);
         assert_eq!(reason(&merged, "limit"), None);
+    }
+
+    fn first_round() -> aggregate::Local {
+        aggregate::Local {
+            segments: vec![aggregate::SegmentAgg {
+                segment: "a".to_owned(),
+                stream: "s".to_owned(),
+                buckets: vec![aggregate::WireBucket {
+                    group: serde_json::Value::Null,
+                    values: BTreeMap::from([("count".to_owned(), json!(3))]),
+                }],
+                sketches: BTreeMap::new(),
+                avgs: BTreeMap::new(),
+                as_of: Some(id(1, 2).to_string()),
+            }],
+            cost: 7,
+            as_of: Some(id(1, 2).to_string()),
+            held: BTreeSet::new(),
+            uncovered: 0,
+        }
+    }
+
+    async fn ask(answer: Option<&'static [u8]>, delay: Duration) -> Option<Bytes> {
+        tokio::time::sleep(delay).await;
+        answer.map(Bytes::from_static)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reasked_keeps_the_fast_answer_and_spends_only_one_deadline() {
+        let start = Instant::now();
+        let asks = vec![
+            (1, ask(Some(b"first"), Duration::from_millis(1))),
+            (2, ask(None, Duration::from_secs(60))),
+            (3, ask(None, Duration::from_secs(60))),
+        ];
+        let answers = reasked(asks).await;
+        assert_eq!(
+            answers,
+            vec![
+                (1, Some(Bytes::from_static(b"first"))),
+                (2, None),
+                (3, None)
+            ]
+        );
+        assert_eq!(start.elapsed(), REASK);
+    }
+
+    #[tokio::test]
+    async fn a_failed_capped_local_run_keeps_the_first_round_buckets() {
+        let first = first_round();
+        let lost = Fail::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the aggregate ran past its deadline",
+            BUSY_NEXT,
+        );
+        let (local, stale) = refill(
+            first,
+            std::future::ready(Err::<aggregate::Local, Fail>(lost)),
+        )
+        .await;
+        assert_eq!(stale, 1);
+        assert_eq!(local.cost, 7);
+        assert_eq!(local.as_of, Some(id(1, 2).to_string()));
+        assert_eq!(local.segments.len(), 1);
+        assert_eq!(local.segments[0].buckets[0].values["count"], json!(3));
+    }
+
+    #[tokio::test]
+    async fn a_capped_local_run_that_answers_replaces_the_first_round() {
+        let second = aggregate::Local {
+            segments: Vec::new(),
+            cost: 11,
+            as_of: None,
+            held: BTreeSet::new(),
+            uncovered: 0,
+        };
+        let (local, stale) = refill(first_round(), std::future::ready(Ok(second))).await;
+        assert_eq!(stale, 0);
+        assert_eq!(local.cost, 11);
+        assert!(local.segments.is_empty());
     }
 
     #[tokio::test]

@@ -102,6 +102,7 @@ limit: most messages, 1 to 10000, default 100. A limit entry in partial says tha
 format: json (default), ndjson or csv. CSV columns are id,stream,at,attempt,headers,encoding,value.
 The JSON reply is {"messages":[...],"asOf":"id or null","cost":0,"partial":[]}.
 cost is the bytes read. partial names uncovered, damaged and limit, never a segment id.
+An aggregate partial names peer, duplicate, held, uncovered and stale; stale says its capped local re-run failed.
 
 GRAPHQL
 Query the same data from a browser or with one POST.

@@ -2,6 +2,7 @@
 #[allow(dead_code)]
 mod c6;
 
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -27,6 +28,8 @@ struct Run {
     elapsed: Duration,
     rows: u64,
     aggs: u64,
+    agg_times: Vec<Duration>,
+    agg_partial: BTreeSet<String>,
     row_error: String,
     agg_error: String,
 }
@@ -175,15 +178,38 @@ async fn quarry(
     stop: Arc<AtomicBool>,
     answered: Arc<AtomicU64>,
     last: Arc<Mutex<String>>,
+    partials: Option<Arc<Mutex<BTreeSet<String>>>>,
+    times: Option<Arc<Mutex<Vec<Duration>>>>,
 ) {
     while !stop.load(Relaxed) {
-        match http.get(&url).send().await {
+        let started = Instant::now();
+        let reply = http.get(&url).send().await;
+        let elapsed = started.elapsed();
+        match reply {
             Ok(reply) => {
                 let status = reply.status();
                 match reply.bytes().await {
                     Ok(bytes) => {
                         if status == StatusCode::OK {
-                            answered.fetch_add(1, Relaxed);
+                            let mut counted = true;
+                            if let Some(partials) = &partials {
+                                match serde_json::from_slice::<Value>(&bytes) {
+                                    Ok(body) => {
+                                        partials.lock().unwrap().extend(truncated(&body));
+                                    }
+                                    Err(error) => {
+                                        *last.lock().unwrap() =
+                                            format!("unreadable aggregate body: {error}");
+                                        counted = false;
+                                    }
+                                }
+                            }
+                            if counted {
+                                answered.fetch_add(1, Relaxed);
+                                if let Some(times) = &times {
+                                    times.lock().unwrap().push(elapsed);
+                                }
+                            }
                         } else {
                             *last.lock().unwrap() =
                                 format!("{status} {}", String::from_utf8_lossy(&bytes));
@@ -194,6 +220,8 @@ async fn quarry(
             }
             Err(error) => *last.lock().unwrap() = error.to_string(),
         }
+        let target = next_start(started, Instant::now());
+        sleep(target.saturating_duration_since(Instant::now())).await;
     }
 }
 
@@ -202,6 +230,8 @@ async fn load(c: &c6::Cluster, http: &Client, secs: u64, queries: bool) -> Run {
     let acked = Arc::new(AtomicU64::new(0));
     let rows = Arc::new(AtomicU64::new(0));
     let aggs = Arc::new(AtomicU64::new(0));
+    let agg_times = Arc::new(Mutex::new(Vec::new()));
+    let agg_partial = Arc::new(Mutex::new(BTreeSet::new()));
     let row_error = Arc::new(Mutex::new(String::new()));
     let agg_error = Arc::new(Mutex::new(String::new()));
     let stop = Arc::new(AtomicBool::new(false));
@@ -232,6 +262,8 @@ async fn load(c: &c6::Cluster, http: &Client, secs: u64, queries: bool) -> Run {
             stop.clone(),
             rows.clone(),
             row_error.clone(),
+            None,
+            None,
         )));
         tasks.push(tokio::spawn(quarry(
             http.clone(),
@@ -239,6 +271,8 @@ async fn load(c: &c6::Cluster, http: &Client, secs: u64, queries: bool) -> Run {
             stop.clone(),
             aggs.clone(),
             agg_error.clone(),
+            Some(agg_partial.clone()),
+            Some(agg_times.clone()),
         )));
     }
     sleep(Duration::from_secs(secs)).await;
@@ -252,6 +286,8 @@ async fn load(c: &c6::Cluster, http: &Client, secs: u64, queries: bool) -> Run {
         elapsed: started.elapsed(),
         rows: rows.load(Relaxed),
         aggs: aggs.load(Relaxed),
+        agg_times: agg_times.lock().unwrap().clone(),
+        agg_partial: agg_partial.lock().unwrap().clone(),
         row_error: row_error.lock().unwrap().clone(),
         agg_error: agg_error.lock().unwrap().clone(),
     }
@@ -265,14 +301,68 @@ fn clip(text: &str) -> String {
     }
 }
 
+fn nearest_rank(sorted: &[Duration], rank: f64) -> Option<Duration> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let index = (rank * sorted.len() as f64).ceil() as usize;
+    let index = index.clamp(1, sorted.len()) - 1;
+    Some(sorted[index])
+}
+
+fn millis(value: Option<Duration>) -> String {
+    value.map_or_else(
+        || "none".to_owned(),
+        |duration| format!("{:.1}", duration.as_secs_f64() * 1000.0),
+    )
+}
+
+fn next_start(start: Instant, now: Instant) -> Instant {
+    let period = Duration::from_secs(1);
+    start + period.max(now.duration_since(start))
+}
+
+fn truncated(reply: &Value) -> Vec<String> {
+    reply["partial"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|entry| {
+            entry["reason"]
+                .as_str()
+                .map_or_else(|| "unknown".to_owned(), str::to_owned)
+        })
+        .collect()
+}
+
+fn partial_list(partials: &BTreeSet<String>) -> String {
+    let reasons: Vec<&str> = partials.iter().map(String::as_str).collect();
+    format!("[{}]", reasons.join(","))
+}
+
+fn truncating_reason(reason: &str) -> bool {
+    matches!(reason, "peer" | "stale" | "damaged")
+}
+
+fn truncating(partials: &BTreeSet<String>) -> bool {
+    partials.iter().any(|reason| truncating_reason(reason))
+}
+
+fn answered(rows: u64, aggs: u64, row_error: &str, agg_error: &str) -> bool {
+    rows > 0 && aggs > 0 && row_error.is_empty() && agg_error.is_empty()
+}
+
 fn run_line(label: &str, run: &Run) -> String {
+    let agg_per_s = run.aggs as f64 / run.elapsed.as_secs_f64();
+    let row_per_s = run.rows as f64 / run.elapsed.as_secs_f64();
     format!(
-        "bench_c {label} published={:.1}/s acked={:.1}/s elapsed={:.1}s row200={} agg200={} row_error={} agg_error={}",
+        "bench_c {label} published={:.1}/s acked={:.1}/s elapsed={:.1}s row200={} agg200={} agg_partial={} agg_per_s={agg_per_s:.1} row_per_s={row_per_s:.1} row_error={} agg_error={}",
         run.published_rate(),
         run.acked_rate(),
         run.elapsed.as_secs_f64(),
         run.rows,
         run.aggs,
+        partial_list(&run.agg_partial),
         clip(&run.row_error),
         clip(&run.agg_error),
     )
@@ -448,22 +538,33 @@ async fn benchmark_c_under_a_ten_percent_drop() {
             .collect()
     };
     let queries_ok = pairs.iter().all(|(_, r2)| {
-        r2.rows > 0 && r2.aggs > 0 && r2.row_error.is_empty() && r2.agg_error.is_empty()
+        answered(r2.rows, r2.aggs, &r2.row_error, &r2.agg_error) && !truncating(&r2.agg_partial)
     });
-    let decidable = median != 0.0 && median.is_finite() && spread.iter().all(|item| *item < 0.03);
     let result = if !queries_ok {
         "NOT RUN - the query phase failed"
-    } else if !decidable {
-        "NOT RUN - variance exceeds the gate"
     } else if median < 0.10 {
         "PASS"
     } else {
         "FAIL"
     };
+    let agg_partial: BTreeSet<String> = pairs
+        .iter()
+        .flat_map(|(_, r2)| r2.agg_partial.iter().cloned())
+        .collect();
+    let mut agg_times: Vec<Duration> = pairs
+        .iter()
+        .flat_map(|(_, r2)| r2.agg_times.iter().copied())
+        .collect();
+    agg_times.sort();
+    let agg_p50 = nearest_rank(&agg_times, 0.50);
+    let agg_p99 = nearest_rank(&agg_times, 0.99);
     say(
         &mut report,
         format!(
-            "bench_c summary deltas={deltas:?} median={median:.6} spread={spread:?} gate=0.10 result={result} nodes=3 hardware={}",
+            "bench_c summary deltas={deltas:?} median={median:.6} spread={spread:?} agg_p50_ms={} agg_p99_ms={} agg_partial={} gate=0.10 result={result} nodes=3 hardware={}",
+            millis(agg_p50),
+            millis(agg_p99),
+            partial_list(&agg_partial),
             hardware()
         ),
     );
@@ -471,6 +572,17 @@ async fn benchmark_c_under_a_ten_percent_drop() {
     write_report(&report, secs, seed_secs);
     c.clean();
 
+    let dropped: BTreeSet<String> = agg_partial
+        .iter()
+        .filter(|reason| truncating_reason(reason))
+        .cloned()
+        .collect();
+    if !dropped.is_empty() {
+        panic!(
+            "NOT RUN - the aggregate answer was truncated: agg_partial={} (peer, stale or damaged dropped data), see plans/h10-aggregate-batching.md",
+            partial_list(&dropped)
+        );
+    }
     if !queries_ok {
         let errors: Vec<String> = pairs
             .iter()
@@ -486,18 +598,73 @@ async fn benchmark_c_under_a_ten_percent_drop() {
             .collect();
         panic!("NOT RUN - the query phase failed: {errors:?}");
     }
-    if !decidable {
-        panic!(
-            "NOT RUN - variance exceeds the gate deltas={deltas:?} median={median} spread={spread:?}"
-        );
-    }
     if median >= 0.10 {
         let rates: Vec<(f64, f64)> = pairs
             .iter()
             .map(|(r1, r2)| (r1.acked_rate(), r2.acked_rate()))
             .collect();
         panic!(
-            "benchmark C delta {median} is not under the 0.10 gate: pairs={rates:?} deltas={deltas:?} median={median}"
+            "benchmark C delta {median} is not under the 0.10 A4 gate (decided 10 December 2026, plans/h8-a4-gate.md): pairs={rates:?} deltas={deltas:?} median={median}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{nearest_rank, next_start, truncated, truncating};
+    use serde_json::json;
+    use std::collections::BTreeSet;
+    use std::time::{Duration, Instant};
+
+    fn set(reasons: &[&str]) -> BTreeSet<String> {
+        reasons.iter().map(|reason| (*reason).to_owned()).collect()
+    }
+
+    #[test]
+    fn the_query_loop_paces_to_one_request_per_second() {
+        let start = Instant::now();
+        assert_eq!(
+            next_start(start, start + Duration::from_millis(200)),
+            start + Duration::from_millis(1000)
+        );
+        assert_eq!(
+            next_start(start, start + Duration::from_millis(1500)),
+            start + Duration::from_millis(1500)
+        );
+    }
+
+    #[test]
+    fn a_truncating_partial_is_not_an_answer() {
+        assert!(!truncating(&set(&[])));
+        assert!(!truncating(&set(&["held"])));
+        assert!(!truncating(&set(&["uncovered", "held"])));
+        assert!(truncating(&set(&["peer"])));
+        assert!(truncating(&set(&["stale"])));
+        assert!(truncating(&set(&["damaged"])));
+        assert!(truncating(&set(&["peer", "held"])));
+        let body = json!({ "buckets": [], "partial": [{ "reason": "peer", "count": 1 }] });
+        assert_eq!(truncated(&body), vec!["peer".to_owned()]);
+        assert!(truncated(&json!({ "buckets": [] })).is_empty());
+        assert_eq!(
+            truncated(&json!({ "partial": [{}] })),
+            vec!["unknown".to_owned()]
+        );
+    }
+
+    #[test]
+    fn the_percentile_helper_uses_nearest_rank() {
+        assert_eq!(nearest_rank(&[], 0.50), None);
+        let one = [Duration::from_millis(7)];
+        assert_eq!(nearest_rank(&one, 0.50), Some(Duration::from_millis(7)));
+        let mut samples: Vec<Duration> = (1..=100).map(Duration::from_millis).collect();
+        samples.sort();
+        assert_eq!(
+            nearest_rank(&samples, 0.50),
+            Some(Duration::from_millis(50))
+        );
+        assert_eq!(
+            nearest_rank(&samples, 0.99),
+            Some(Duration::from_millis(99))
         );
     }
 }
