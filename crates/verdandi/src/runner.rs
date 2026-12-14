@@ -35,11 +35,11 @@ use verdandi_core::ids::SegmentId;
 use verdandi_core::keys::Keys;
 use verdandi_http::{AuthChange, AuthView, Cluster, Health, NodeInfo, Op, Peers, Reply};
 use verdandi_net::{
-    ClusterId, Hello, Net, Reply as Welcome, Wire, open_members_any, seal, seal_members,
+    ClusterId, Hello, Net, Reply as Welcome, Wire, open_members_versioned, seal, seal_members,
 };
 use verdandi_node::{
-    Cmd, Effect, Inbound, Input, Job, Knobs, LEASE_MS, Msg, Node, Output, STEP_MS, Sense, Store,
-    expired, node_sample,
+    Cmd, Effect, Inbound, Input, Job, Knobs, LEASE_MS, Marks, Msg, Node, Output, STEP_MS, Sense,
+    Store, expired, node_sample,
 };
 use verdandi_store::block::{PAGE, align, decode_bytes};
 use verdandi_store::engine::{Handle, OsRandom, Random};
@@ -63,6 +63,7 @@ const COPY_COOL: Duration = Duration::from_secs(3);
 const COPY_EXTRA: Duration = Duration::from_secs(30);
 const PROPOSE_WAIT: Duration = Duration::from_secs(5);
 const UNCONFIRMED: &str = "unconfirmed";
+const STREAM_VERSION: u8 = 3;
 
 type Waiting = (
     u64,
@@ -283,6 +284,7 @@ struct Transfer {
 
 struct Data {
     handle: Handle,
+    writes: bool,
     copies: BTreeMap<(u64, u64), Transfer>,
     extra: BTreeMap<(u64, u64), Instant>,
     cool: BTreeMap<(u64, u64), Instant>,
@@ -304,6 +306,13 @@ pub fn node_id(segment: SegmentId) -> u64 {
     let mut low = [0u8; 8];
     low.copy_from_slice(&digest[24..]);
     u64::from_be_bytes(low)
+}
+
+fn streamable_of(can: &BTreeSet<u64>, marks: &Marks) -> BTreeSet<u64> {
+    can.iter()
+        .copied()
+        .filter(|id| marks.contains_key(id))
+        .collect()
 }
 
 async fn next_commit(data: &mut Option<Data>) -> Option<(SegmentId, u64, Vec<u8>)> {
@@ -610,6 +619,16 @@ impl Driver {
             }
             node.catch_up(origin_ms, id);
         }
+        if let Some(handle) = &engine {
+            let can: BTreeSet<u64> = handle
+                .streamable()
+                .await
+                .map_err(Error::other)?
+                .iter()
+                .map(|sid| node_id(*sid))
+                .collect();
+            node.streamable = streamable_of(&can, &node.marks);
+        }
         let may_found = discovery.is_some() && members.is_empty() && cluster.is_none();
         let disco = discovery.map(|d| Disco {
             url: d.url,
@@ -632,6 +651,7 @@ impl Driver {
         let data = match engine {
             Some(handle) => {
                 let hook = handle.subscribe_held().await.map_err(Error::other)?;
+                handle.writes(false).await.map_err(Error::other)?;
                 let led_until = handle.now_ms() + LEASE_MS;
                 handle
                     .lead(BTreeSet::new(), led_until)
@@ -644,6 +664,7 @@ impl Driver {
                     .collect();
                 Some(Data {
                     handle,
+                    writes: false,
                     copies: BTreeMap::new(),
                     extra: BTreeMap::new(),
                     cool: BTreeMap::new(),
@@ -877,6 +898,7 @@ impl Runner {
 
     pub fn cluster_keys(&self, keys: Keys) -> Cluster {
         let (seen, me, addr) = (self.seen.clone(), self.me, self.addr.clone());
+        let net = self.net.clone();
         let hello = move |hello: Hello, sealing: &[u8]| {
             let mut s = seen.lock().unwrap();
             if let Some(theirs) = hello.cluster
@@ -894,6 +916,7 @@ impl Runner {
                     list.push((*id, at.clone(), *flag || s.members.contains(id)));
                 }
             }
+            debug_assert_eq!(list.first().map(|m| m.0), Some(me));
             let reply = Welcome {
                 cluster: s.cluster,
                 members: list,
@@ -1016,6 +1039,7 @@ impl Runner {
             .with_propose(Box::new(offer))
             .with_random(Box::new(random))
             .with_chaos(self.net.chaos())
+            .with_version(Box::new(move |id, wire| net.set_version(id, wire)))
     }
 
     pub async fn failed(&self) {
@@ -1097,7 +1121,7 @@ impl Driver {
             tokio::select! {
                 _ = timer.tick() => self.on_tick().await?,
                 Some(block) = next_commit(&mut self.data) => self.on_commit(block).await?,
-                Some(found) = self.platform.recv() => self.on_platform(found)?,
+                Some(found) = self.platform.recv() => self.on_platform(found).await?,
                 got = self.rx.recv() => {
                     let Some(first) = got else { return Ok(()) };
                     let mut batch = vec![first];
@@ -1132,8 +1156,8 @@ impl Driver {
         }
     }
 
-    fn on_platform(&mut self, found: Platform) -> Result<()> {
-        match found {
+    async fn on_platform(&mut self, found: Platform) -> Result<()> {
+        let result = match found {
             Platform::Signal(bit) => self.step(vec![Cmd::Signal(bit)], Vec::new()),
             Platform::Fetched(sid) => {
                 let id = node_id(sid);
@@ -1180,7 +1204,9 @@ impl Driver {
                 self.node.view.set_body(body, now, run);
                 Ok(())
             }
-        }
+        };
+        result?;
+        self.sync_writes().await
     }
 
     fn on_propose(
@@ -1363,7 +1389,7 @@ impl Driver {
     ) -> Result<()> {
         self.apply(effects)?;
         for (to, msg, version) in frames {
-            if to != self.me {
+            if to != self.me && speakable(&msg, self.net.version(to)) {
                 send(
                     to,
                     msg,
@@ -1478,7 +1504,9 @@ impl Driver {
                 }),
             }
         }
-        self.step(Vec::new(), frames)
+        self.step(Vec::new(), frames)?;
+        self.sync_writes().await?;
+        Ok(())
     }
 
     fn wire(&self) -> Wire {
@@ -2220,6 +2248,7 @@ impl Driver {
                 (self.me, d.restart),
                 self.seen.clone(),
                 d.reached.clone(),
+                self.net.clone(),
             ));
         }
         if d.may_found && alone && d.reached.load(Relaxed) >= FOUND_ROUNDS {
@@ -2299,6 +2328,27 @@ impl Driver {
         Ok(())
     }
 
+    async fn refresh_streamable(&mut self) -> Result<()> {
+        let Some(data) = &self.data else {
+            return Ok(());
+        };
+        let ids = data.handle.streamable().await.map_err(Error::other)?;
+        let can: BTreeSet<u64> = ids.iter().map(|sid| node_id(*sid)).collect();
+        self.node.streamable = streamable_of(&can, &self.node.marks);
+        Ok(())
+    }
+
+    async fn sync_writes(&mut self) -> Result<()> {
+        let open = self.node.writable();
+        if let Some(data) = &mut self.data
+            && data.writes != open
+        {
+            data.writes = open;
+            data.handle.writes(open).await.map_err(Error::other)?;
+        }
+        Ok(())
+    }
+
     async fn on_tick(&mut self) -> Result<()> {
         if self.seen.lock().unwrap().left {
             return Ok(());
@@ -2322,12 +2372,14 @@ impl Driver {
             Cmd::Lead,
         ];
         if self.tick.is_multiple_of(GOSSIP_MS / STEP_MS) {
+            self.refresh_streamable().await?;
             cmds.push(Cmd::Gossip {
                 to: self.gossip_targets(),
             });
         }
         cmds.extend(self.wishes.values().cloned().map(|set| Cmd::Wish { set }));
         self.step(cmds, Vec::new())?;
+        self.sync_writes().await?;
         if self.tick % (SAMPLE_MS / STEP_MS) == self.node.phase_ms / STEP_MS {
             self.sample(now, run).await?;
         }
@@ -2442,6 +2494,10 @@ impl Driver {
     }
 }
 
+fn speakable(msg: &Msg, version: u8) -> bool {
+    !matches!(msg, Msg::Stream(_)) || version >= STREAM_VERSION
+}
+
 async fn holds_data(busy: bool, handle: Option<Handle>) -> Result<bool> {
     let Some(handle) = handle.filter(|_| !busy) else {
         return Ok(busy);
@@ -2465,6 +2521,7 @@ async fn hello_round(
     (node, incarnation): (u64, u64),
     seen: Arc<Mutex<Seen>>,
     reached: Arc<AtomicU32>,
+    net: Net,
 ) {
     let sent_ms = u64::try_from(
         SystemTime::now()
@@ -2495,10 +2552,16 @@ async fn hello_round(
         match client.post(&target).body(body).send().await {
             Ok(reply) if reply.status().is_success() => {
                 let bytes = reply.bytes().await;
-                let Some(reply) = bytes.ok().and_then(|b| open_members_any(&keys, &b).ok()) else {
+                let Some((reply, wire)) = bytes
+                    .ok()
+                    .and_then(|b| open_members_versioned(&keys, &b).ok())
+                else {
                     warn!("hello reply is not valid");
                     return;
                 };
+                if let Some(first) = reply.members.first() {
+                    net.set_version(first.0, wire);
+                }
                 let mut seen = seen.lock().unwrap();
                 if let (Some(theirs), Some(first)) = (reply.cluster, reply.members.first()) {
                     seen.heard.push((first.0, theirs));
@@ -2538,6 +2601,13 @@ async fn hello_round(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_streamable_set_is_the_marks_intersection() {
+        let marks: Marks = BTreeMap::from([(1, 0), (2, 0)]);
+        let can = BTreeSet::from([2, 3]);
+        assert_eq!(streamable_of(&can, &marks), BTreeSet::from([2]));
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn saved_is_written_before_the_first_frame_leaves() {
@@ -2625,6 +2695,133 @@ mod tests {
         );
         assert_eq!(second.disk_total, first.disk_total);
         driver.net.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_write_gate_follows_the_node_join_and_group_state() {
+        use verdandi_core::cluster::view::{Head, State, Update};
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/prec6-dirs");
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = tempfile::tempdir_in(root).unwrap();
+        let me = own_id(dir.path()).unwrap();
+        let store = dir.path().join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let (engine, handle) = verdandi_store::engine::Engine::open_as(
+            verdandi_store::fs::RealFs,
+            &store,
+            Arc::new(verdandi_store::engine::WallClock),
+            Box::new(verdandi_store::engine::OsRandom),
+            me,
+        )
+        .await
+        .unwrap();
+        let engine = tokio::spawn(engine.run());
+        let mut driver = Driver::build(
+            Keys::single(b"cluster key".to_vec()),
+            "127.0.0.1:0",
+            Vec::new(),
+            true,
+            dir.path().into(),
+            None,
+            Some(handle.clone()),
+            FORMAT_MAX,
+        )
+        .await
+        .unwrap();
+        assert!(!driver.data.as_ref().unwrap().writes);
+        let peer = if me == 2 { 3 } else { 2 };
+        let mut saved = driver.node.raft.save().expect("save");
+        saved.meta.members = BTreeSet::from([me, peer]);
+        saved.meta.groups = Groups {
+            epoch: 1,
+            size: 2,
+            groups: vec![vec![me, peer]],
+            stand_ins: Vec::new(),
+        };
+        driver.node.raft = Control::restore(me, saved).expect("restore");
+        driver.node.view.merge(
+            &[Update {
+                disk: peer,
+                head: Head {
+                    restart: 1,
+                    heartbeat: 0,
+                    state: State::Alive,
+                },
+                body: Some(((1, 0), Body::default())),
+            }],
+            0,
+            0,
+        );
+        driver.node.joined = true;
+        driver.sync_writes().await.unwrap();
+        assert!(driver.data.as_ref().unwrap().writes);
+        let mut saved = driver.node.raft.save().expect("save");
+        saved.meta.members.retain(|id| *id != me);
+        driver.node.raft = Control::restore(me, saved).expect("restore");
+        driver.sync_writes().await.unwrap();
+        assert!(!driver.data.as_ref().unwrap().writes);
+        driver.net.stop();
+        engine.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hello_reply_sets_the_responders_version_only() {
+        use verdandi_net::WIRE_VERSION;
+        const KEY: &[u8] = b"0123456789abcdef0123456789abcdef";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sealed_reply = seal_members(
+            KEY,
+            &Welcome {
+                cluster: None,
+                members: vec![
+                    (42, "127.0.0.1:7946".into(), true),
+                    (43, "127.0.0.1:7947".into(), true),
+                ],
+            },
+        )
+        .unwrap();
+        let cluster = Cluster::new_with_sealer(
+            Keys::single(KEY.to_vec()),
+            Box::new(move |_, _| sealed_reply.clone()),
+            Box::new(String::new),
+        );
+        tokio::spawn(verdandi_http::serve_with(
+            listener,
+            verdandi_http::Node::default(),
+            Some(Arc::new(cluster)),
+            std::future::pending(),
+        ));
+        let (net, _rx) = Net::start_keys(Keys::single(KEY.to_vec()), "127.0.0.1:0", 7)
+            .await
+            .unwrap();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let reached = Arc::new(AtomicU32::new(0));
+        hello_round(
+            format!("http://{addr}"),
+            Keys::single(KEY.to_vec()),
+            "127.0.0.1:7000".into(),
+            (7, 0),
+            seen.clone(),
+            reached.clone(),
+            net.clone(),
+        )
+        .await;
+        assert_eq!(net.version(42), WIRE_VERSION);
+        assert_eq!(net.version(43), 1);
+        assert_eq!(net.version(7), 1);
+        assert_eq!(reached.load(Relaxed), 1);
+        assert!(seen.lock().unwrap().known.contains_key(&42));
+        net.stop();
+    }
+
+    #[test]
+    fn a_stream_frame_goes_only_to_a_peer_at_the_stream_version() {
+        let stream = Msg::Stream(BTreeSet::new());
+        assert!(!speakable(&stream, 1));
+        assert!(!speakable(&stream, 2));
+        assert!(speakable(&stream, 3));
+        assert!(speakable(&Msg::Drop(1), 1));
     }
 
     #[test]

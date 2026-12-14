@@ -27,6 +27,33 @@ impl Bitmap {
             .is_some_and(|w| (w >> (position % 64)) & 1 == 1)
     }
 
+    fn covers(&self, start: u32, count: u32) -> bool {
+        if count == 0 {
+            return true;
+        }
+        let Some(end) = start.checked_add(count) else {
+            return false;
+        };
+        let first = start as usize / 64;
+        let last = (end - 1) as usize / 64;
+        if self.0.len() <= last {
+            return false;
+        }
+        for word in first..=last {
+            let lo = if word == first { start % 64 } else { 0 };
+            let hi = if word == last { (end - 1) % 64 + 1 } else { 64 };
+            let mask = if hi == 64 {
+                !0u64 << lo
+            } else {
+                ((1u64 << hi) - 1) & (!0u64 << lo)
+            };
+            if self.0[word] & mask != mask {
+                return false;
+            }
+        }
+        true
+    }
+
     fn positions(&self) -> impl Iterator<Item = u32> + '_ {
         (0..self.0.len() as u32 * 64).filter(|p| self.get(*p))
     }
@@ -158,6 +185,26 @@ enum Found {
 
 type Candidate = (Address, MessageId, String, Found);
 
+struct ScanCtx<'a> {
+    g: &'a GroupState,
+    selector: &'a str,
+    now: u64,
+    filter: Option<&'a Filter>,
+    mem: Option<&'a GroupMem>,
+    holds: Option<&'a BTreeMap<Address, Hold>>,
+    limit: usize,
+    cap: usize,
+    led: Option<&'a BTreeSet<SegmentId>>,
+}
+
+#[derive(Default)]
+struct ScanOut {
+    free: usize,
+    skips: usize,
+    found: Vec<Candidate>,
+    left: Vec<String>,
+}
+
 pub enum Body<'a> {
     Read(Box<dyn Document + 'a>),
     Gone,
@@ -281,119 +328,206 @@ impl Core {
         req: &TakeRequest<'_>,
         now: u64,
         filter: Option<&Filter>,
-        read: ReadBody<'_>,
+        mut read: ReadBody<'_>,
     ) -> (Vec<Candidate>, Vec<String>) {
-        let mut found = Vec::new();
-        let mut left = Vec::new();
+        let mut out = ScanOut::default();
         let Some(g) = self.state.groups.get(req.group) else {
-            return (found, left);
+            return (out.found, out.left);
         };
         let mem = self.mem.get(req.group);
         if mem.is_some_and(|m| m.forgetting) {
-            return (found, left);
+            return (out.found, out.left);
         }
         let holds = mem.map(|m| &m.holds);
         let cursor = mem.map_or("", |m| m.cursor.as_str());
-        let streams = self
-            .state
-            .streams
-            .range::<str, _>((Bound::Excluded(cursor), Bound::Unbounded))
-            .chain(
-                self.state
-                    .streams
-                    .range::<str, _>((Bound::Unbounded, Bound::Included(cursor))),
-            );
         let limit = req.limit.max(1);
         let cap = 4 * limit;
-        let mut free = 0;
-        let mut skips = 0;
-        'streams: for (stream, starts) in streams {
-            let mark = if names::matches(req.selector, stream) {
-                None
-            } else if names::matches(req.selector, names::origin(stream)) {
-                match g.redrive.get(stream) {
-                    Some(mark) => Some(*mark),
-                    None => continue,
+        let led = self.led.as_ref();
+        let all_led = led.is_none_or(|led| self.state.segments.is_subset(led));
+        let partial_led = if all_led {
+            None
+        } else {
+            let led = led.expect("checked above");
+            let led_segments = self.state.segments.intersection(led).count();
+            (led_segments * 2 >= self.state.segments.len()).then_some(led)
+        };
+        let ctx = ScanCtx {
+            g,
+            selector: req.selector,
+            now,
+            filter,
+            mem,
+            holds,
+            limit,
+            cap,
+            led: partial_led,
+        };
+        if all_led || partial_led.is_some() {
+            let streams = self
+                .state
+                .streams
+                .range::<str, _>((Bound::Excluded(cursor), Bound::Unbounded))
+                .chain(
+                    self.state
+                        .streams
+                        .range::<str, _>((Bound::Unbounded, Bound::Included(cursor))),
+                );
+            for (stream, starts) in streams {
+                if !self.scan_stream(&ctx, stream, starts.values().copied(), &mut read, &mut out) {
+                    break;
                 }
-            } else {
-                continue;
-            };
-            let tombstone = self.state.tombstone(stream);
-            for start in starts.values() {
-                if self
-                    .led
-                    .as_ref()
-                    .is_some_and(|led| !led.contains(&start.segment))
-                {
-                    continue;
-                }
-                let Some(chunk) = self.state.chunks.get(start) else {
-                    continue;
+            }
+        } else {
+            let led = led.expect("checked above");
+            let mut by_stream: BTreeMap<&str, Vec<(MessageId, Address)>> = BTreeMap::new();
+            for segment in led {
+                let first = Address {
+                    segment: *segment,
+                    position: 0,
                 };
-                for n in 0..chunk.count {
-                    let Some(id) = nth_id(chunk.first_id, n) else {
-                        break;
-                    };
-                    let at = Address {
-                        segment: start.segment,
-                        position: start.position + n,
-                    };
-                    if tombstone.is_some_and(|t| id <= t)
-                        || (mark.is_none() && g.before_from(id))
-                        || mark.is_some_and(|m| id > m)
-                        || g.is_acked(at)
-                        || holds.is_some_and(|h| h.contains_key(&at))
+                let last = Address {
+                    segment: *segment,
+                    position: u32::MAX,
+                };
+                for (start, chunk) in self.state.chunks.range(first..=last) {
+                    if self
+                        .state
+                        .streams
+                        .get(chunk.stream.as_str())
+                        .and_then(|starts| starts.get(&chunk.first_id))
+                        != Some(start)
                     {
                         continue;
                     }
-                    let failure = g.failures.get(&at);
-                    let timing = self.state.timing.get(&at).copied().unwrap_or_default();
-                    let due = failure
-                        .map_or(0, |f| f.not_before)
-                        .max(timing.delay_until.unwrap_or(0));
-                    let kind = if failure.is_some_and(|f| f.count >= MAX_FAILURES) {
-                        Found::Dead(Reason::Attempts)
-                    } else if timing.expire_at.is_some_and(|e| e <= now) {
-                        Found::Dead(Reason::Expired)
-                    } else if due > now {
-                        Found::Wait(due)
-                    } else {
-                        let matched = match filter {
-                            Some(f) => {
-                                let attempt = mem
-                                    .and_then(|m| m.delivered.get(&at))
-                                    .map_or(0, |d| d.count)
-                                    .max(failure.map_or(0, |f| f.count))
-                                    + 1;
-                                match read(at, attempt) {
-                                    Body::Failed => true,
-                                    Body::Read(document) => f.matches(document.as_ref()),
-                                    Body::Gone => false,
-                                }
-                            }
-                            None => true,
-                        };
-                        if !matched {
-                            skips += 1;
-                            found.push((at, id, stream.clone(), Found::Skip));
-                            if skips == cap {
-                                left.push(stream.clone());
-                                break 'streams;
-                            }
-                            continue;
-                        }
-                        if free == limit {
-                            left.push(stream.clone());
-                            continue 'streams;
-                        }
-                        free += 1;
-                        Found::Free
-                    };
-                    found.push((at, id, stream.clone(), kind));
+                    by_stream
+                        .entry(chunk.stream.as_str())
+                        .or_default()
+                        .push((chunk.first_id, *start));
+                }
+            }
+            for starts in by_stream.values_mut() {
+                starts.sort_by_key(|(first_id, _)| *first_id);
+            }
+            let streams = by_stream
+                .range::<str, _>((Bound::Excluded(cursor), Bound::Unbounded))
+                .chain(by_stream.range::<str, _>((Bound::Unbounded, Bound::Included(cursor))));
+            for (stream, starts) in streams {
+                if !self.scan_stream(
+                    &ctx,
+                    stream,
+                    starts.iter().map(|(_, start)| *start),
+                    &mut read,
+                    &mut out,
+                ) {
+                    break;
                 }
             }
         }
-        (found, left)
+        (out.found, out.left)
+    }
+
+    fn scan_stream<'a>(
+        &self,
+        ctx: &ScanCtx<'_>,
+        stream: &str,
+        starts: impl Iterator<Item = Address>,
+        read: &mut ReadBody<'a>,
+        out: &mut ScanOut,
+    ) -> bool {
+        let mark = if names::matches(ctx.selector, stream) {
+            None
+        } else if names::matches(ctx.selector, names::origin(stream)) {
+            match ctx.g.redrive.get(stream) {
+                Some(mark) => Some(*mark),
+                None => return true,
+            }
+        } else {
+            return true;
+        };
+        let tombstone = self.state.tombstone(stream);
+        for start in starts {
+            #[cfg(test)]
+            meter::chunk();
+            if ctx.led.is_some_and(|led| !led.contains(&start.segment)) {
+                continue;
+            }
+            let Some(chunk) = self.state.chunks.get(&start) else {
+                continue;
+            };
+            if ctx
+                .g
+                .acked
+                .get(&start.segment)
+                .is_some_and(|b| b.covers(start.position, chunk.count))
+            {
+                continue;
+            }
+            for n in 0..chunk.count {
+                #[cfg(test)]
+                meter::message();
+                let Some(id) = nth_id(chunk.first_id, n) else {
+                    break;
+                };
+                let at = Address {
+                    segment: start.segment,
+                    position: start.position + n,
+                };
+                if tombstone.is_some_and(|t| id <= t)
+                    || (mark.is_none() && ctx.g.before_from(id))
+                    || mark.is_some_and(|m| id > m)
+                    || ctx.g.is_acked(at)
+                    || ctx.holds.is_some_and(|h| h.contains_key(&at))
+                {
+                    continue;
+                }
+                let failure = ctx.g.failures.get(&at);
+                let timing = self.state.timing.get(&at).copied().unwrap_or_default();
+                let due = failure
+                    .map_or(0, |f| f.not_before)
+                    .max(timing.delay_until.unwrap_or(0));
+                let kind = if failure.is_some_and(|f| f.count >= MAX_FAILURES) {
+                    Found::Dead(Reason::Attempts)
+                } else if timing.expire_at.is_some_and(|e| e <= ctx.now) {
+                    Found::Dead(Reason::Expired)
+                } else if due > ctx.now {
+                    Found::Wait(due)
+                } else {
+                    let matched = match ctx.filter {
+                        Some(f) => {
+                            let attempt = ctx
+                                .mem
+                                .and_then(|m| m.delivered.get(&at))
+                                .map_or(0, |d| d.count)
+                                .max(failure.map_or(0, |f| f.count))
+                                + 1;
+                            match (*read)(at, attempt) {
+                                Body::Failed => true,
+                                Body::Read(document) => f.matches(document.as_ref()),
+                                Body::Gone => false,
+                            }
+                        }
+                        None => true,
+                    };
+                    if !matched {
+                        out.skips += 1;
+                        out.found.push((at, id, stream.to_owned(), Found::Skip));
+                        if out.skips == ctx.cap {
+                            out.left.push(stream.to_owned());
+                            return false;
+                        }
+                        continue;
+                    }
+                    if out.free == ctx.limit {
+                        out.left.push(stream.to_owned());
+                        return true;
+                    }
+                    out.free += 1;
+                    Found::Free
+                };
+                out.found.push((at, id, stream.to_owned(), kind));
+            }
+        }
+        true
     }
 
     fn ensure_group(&mut self, group: &str, now: u64) -> Generation {
@@ -1006,6 +1140,33 @@ impl Core {
             }
         }
         Some(stats)
+    }
+}
+
+#[cfg(test)]
+mod meter {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CHUNKS: Cell<u64> = const { Cell::new(0) };
+        static MESSAGES: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn reset() {
+        CHUNKS.with(|c| c.set(0));
+        MESSAGES.with(|c| c.set(0));
+    }
+
+    pub(super) fn counts() -> (u64, u64) {
+        (CHUNKS.with(Cell::get), MESSAGES.with(Cell::get))
+    }
+
+    pub(super) fn chunk() {
+        CHUNKS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(super) fn message() {
+        MESSAGES.with(|c| c.set(c.get() + 1));
     }
 }
 
@@ -2407,5 +2568,127 @@ mod tests {
             .collect();
         assert_eq!(dead.len(), 1, "{leader_actions:?}");
         assert_eq!(dead[0].address, at);
+    }
+
+    #[test]
+    fn a_take_walks_only_chunks_in_led_segments() {
+        let mut core = Core::new(INC);
+        publish(&mut core, "a", addr(1, 0), 10, 1);
+        publish(&mut core, "a", addr(2, 0), 5, 1);
+        publish(&mut core, "b", addr(1, 1), 1, 1);
+        publish(&mut core, "c", addr(3, 0), 2, 1);
+        core.set_led([seg(2)].into_iter().collect());
+        meter::reset();
+        assert_eq!(ids(&take(&mut core, "g", "*", 10, 1, 20)), [id(5, 0)]);
+        let (chunks, messages) = meter::counts();
+        assert_eq!(chunks, 1, "chunks");
+        assert_eq!(messages, 1, "messages");
+    }
+
+    #[test]
+    fn a_take_with_a_lead_set_keeps_stream_and_message_order() {
+        let mut core = Core::new(INC);
+        publish(&mut core, "a", addr(2, 0), 10, 1);
+        publish(&mut core, "a", addr(3, 0), 5, 1);
+        publish(&mut core, "b", addr(2, 1), 1, 1);
+        publish(&mut core, "c", addr(4, 0), 2, 1);
+        publish(&mut core, "d", addr(5, 0), 3, 1);
+        publish(&mut core, "e", addr(6, 0), 4, 1);
+        core.set_led([seg(2), seg(3)].into_iter().collect());
+        meter::reset();
+        assert_eq!(
+            ids(&take(&mut core, "g", "*", 10, 1, 20)),
+            [id(5, 0), id(10, 0), id(1, 0)]
+        );
+        let (chunks, messages) = meter::counts();
+        assert_eq!(chunks, 3, "chunks");
+        assert_eq!(messages, 3, "messages");
+    }
+
+    #[test]
+    fn a_take_skips_a_chunk_whose_positions_are_all_acked() {
+        let mut core = Core::new(INC);
+        publish(&mut core, "s", addr(1, 0), 1, 3);
+        assert_eq!(ids(&take(&mut core, "g", "s", 1, 1, 2)), [id(1, 0)]);
+        ack_all(&mut core, 1, 2);
+        assert_eq!(ids(&take(&mut core, "g", "s", 1, 2, 3)), [id(1, 1)]);
+        ack_all(&mut core, 2, 3);
+        meter::reset();
+        assert_eq!(ids(&take(&mut core, "g", "s", 1, 3, 4)), [id(1, 2)]);
+        let (chunks, messages) = meter::counts();
+        assert_eq!(chunks, 1, "chunks");
+        assert_eq!(messages, 3, "messages");
+        ack_all(&mut core, 3, 4);
+        meter::reset();
+        assert!(take(&mut core, "g", "s", 1, 4, 5).is_empty());
+        let (chunks, messages) = meter::counts();
+        assert_eq!(chunks, 1, "chunks");
+        assert_eq!(messages, 0, "messages");
+    }
+
+    #[test]
+    fn bitmap_covers_a_range_crossing_a_word_boundary() {
+        let mut bits = Bitmap::default();
+        for position in 62..70 {
+            bits.set(position);
+        }
+        assert!(bits.covers(62, 8));
+        assert!(!bits.covers(61, 8));
+        assert!(!bits.covers(62, 9));
+        assert!(bits.covers(70, 0));
+        assert!(!bits.covers(u32::MAX, 1));
+    }
+
+    #[test]
+    fn a_take_with_a_duplicate_first_id_uses_the_state_streams_entry() {
+        let mut core = Core::new(INC);
+        publish(&mut core, "a", addr(1, 0), 5, 1);
+        publish(&mut core, "a", addr(2, 0), 5, 1);
+        publish(&mut core, "b", addr(3, 0), 1, 1);
+        publish(&mut core, "c", addr(4, 0), 2, 1);
+        publish(&mut core, "d", addr(5, 0), 3, 1);
+        assert_eq!(core.state.segments.len(), 5);
+        core.set_led([seg(1), seg(2)].into_iter().collect());
+        meter::reset();
+        let handed = take(&mut core, "g", "*", 10, 1, 20);
+        assert_eq!(ids(&handed), [id(5, 0)]);
+        assert_eq!(handed[0].address, addr(2, 0));
+    }
+
+    #[test]
+    fn a_take_falls_back_to_the_linear_walk_when_most_local_segments_are_led() {
+        let mut core = Core::new(INC);
+        publish(&mut core, "a", addr(1, 0), 10, 1);
+        publish(&mut core, "b", addr(2, 0), 5, 1);
+        publish(&mut core, "c", addr(3, 0), 1, 1);
+        core.set_led([seg(1), seg(2)].into_iter().collect());
+        meter::reset();
+        assert_eq!(
+            ids(&take(&mut core, "g", "*", 10, 1, 20)),
+            [id(10, 0), id(5, 0)]
+        );
+        let (chunks, messages) = meter::counts();
+        assert_eq!(chunks, 3, "chunks");
+        assert_eq!(messages, 2, "messages");
+    }
+
+    #[test]
+    fn a_take_in_the_led_map_rotates_streams_from_the_cursor() {
+        let mut core = Core::new(INC);
+        publish(&mut core, "a", addr(1, 0), 10, 1);
+        publish(&mut core, "b", addr(1, 1), 5, 1);
+        publish(&mut core, "c", addr(3, 0), 1, 1);
+        publish(&mut core, "d", addr(4, 0), 2, 1);
+        publish(&mut core, "e", addr(5, 0), 3, 1);
+        core.set_led([seg(1), seg(2)].into_iter().collect());
+        let first = take(&mut core, "g", "*", 1, 1, 20);
+        assert_eq!(ids(&first), [id(10, 0)]);
+        assert_eq!(first[0].stream, "a");
+        let released = core.release(Receipt(1), &ids(&first));
+        sync(&mut core, released, 21);
+        let second = take(&mut core, "g", "*", 1, 2, 22);
+        assert_eq!(ids(&second), [id(5, 0)]);
+        assert_eq!(second[0].stream, "b");
+        assert_eq!(second[0].address, addr(1, 1));
     }
 }

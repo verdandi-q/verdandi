@@ -2,6 +2,7 @@
 #[allow(dead_code)]
 mod kit;
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -149,6 +150,10 @@ async fn settle_refusals_change_nothing_and_a_repeat_gets_200() {
     let ack = json!({ "ack": [published[0]] }).to_string();
     let unknown = call(node.post(&format!("/r/{ZERO_RECEIPT}"), ack.clone())).await;
     refused(&unknown, StatusCode::CONFLICT);
+    assert_eq!(
+        unknown.body["error"],
+        "the receipt is unknown or its lease expired"
+    );
     let both = json!({ "ack": [published[0], ZERO_ID] }).to_string();
     refused(
         &call(node.post(&format!("/r/{receipt}"), both)).await,
@@ -720,6 +725,41 @@ async fn a_wait_with_no_reply_answers_204_with_the_link() {
     assert!(started.elapsed() >= Duration::from_secs(1));
     let link = answer.headers["link"].to_str().expect("text");
     assert_eq!(link, format!("</a/{handle}?wait=1>; rel=\"next\""));
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn a_segment_leadership_change_does_not_drop_the_live_lease() {
+    let (_dir, node) = boot().await;
+    let published = ids(&call(node.post("/s/s", "1")).await);
+    let owned: BTreeSet<_> = node
+        .handle
+        .segments()
+        .await
+        .expect("segments")
+        .into_iter()
+        .collect();
+    node.handle
+        .lead(owned.clone(), u64::MAX)
+        .await
+        .expect("lead");
+    let take = call(node.get("/s/s?group=g")).await;
+    assert_eq!(taken(&take), published);
+    let receipt = take.body["receipt"].as_str().expect("receipt");
+    node.handle
+        .lead(BTreeSet::new(), u64::MAX)
+        .await
+        .expect("unlead");
+    let ack = call(node.post(
+        &format!("/r/{receipt}"),
+        json!({ "ack": published }).to_string(),
+    ))
+    .await;
+    assert_eq!(ack.status, StatusCode::OK, "{}", ack.body);
+    node.handle.lead(owned, u64::MAX).await.expect("lead");
+    let again = call(node.get("/s/s?group=g")).await;
+    assert_eq!(again.status, StatusCode::NO_CONTENT, "{}", again.body);
+    assert!(again.bytes.is_empty(), "{}", again.body);
     node.stop().await;
 }
 

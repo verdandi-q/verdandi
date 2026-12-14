@@ -33,6 +33,7 @@ pub const LEASE_MS: u64 = 3_000;
 pub(crate) const REPLICATE_MS: u64 = 5_000;
 pub const ISR_MS: u64 = 2 * LEASE_MS;
 pub const REPLACE_MS: u64 = 30_000;
+const HANDOVER_MS: u64 = 2_000;
 const STOPS: u8 = SIGTERM | LIFECYCLE;
 const SEG_ASKS_MAX: usize = 64;
 const FRESH_MS: u64 = 2 * GOSSIP_MS;
@@ -183,6 +184,7 @@ pub enum Msg {
         unnamed: Option<(u64, Option<u64>)>,
         named: Vec<((u64, u64), u64)>,
     },
+    Stream(BTreeSet<u64>),
 }
 
 impl Msg {
@@ -590,6 +592,8 @@ pub fn node_sample(node: &mut Node, sense: &Sense) -> Sampled {
 pub struct Node {
     pub(crate) me: u64,
     pub marks: Marks,
+    pub streamable: BTreeSet<u64>,
+    pub(crate) streams: BTreeMap<u64, (u64, u64, BTreeSet<u64>)>,
     pub epochs: Marks,
     pub dropped: Marks,
     pub view: View,
@@ -601,6 +605,7 @@ pub struct Node {
     pub(crate) boot_run_ms: u64,
     pub(crate) proposed_groups: Option<(u64, u64)>,
     pub stop_run_ms: Option<u64>,
+    pub(crate) handover: Option<u64>,
     pub(crate) heavy: BTreeMap<u64, (Hold, u64)>,
     pub(crate) trips: BTreeMap<u64, (u64, u64)>,
     pub reconciled: bool,
@@ -722,6 +727,8 @@ impl Node {
         Self {
             me,
             marks: Marks::new(),
+            streamable: BTreeSet::new(),
+            streams: BTreeMap::new(),
             epochs: Marks::new(),
             dropped: Marks::new(),
             view,
@@ -733,6 +740,7 @@ impl Node {
             boot_run_ms: run,
             proposed_groups: None,
             stop_run_ms: None,
+            handover: None,
             heavy: BTreeMap::new(),
             trips: BTreeMap::new(),
             reconciled: false,
@@ -930,6 +938,9 @@ impl Node {
                         to.into_iter()
                             .map(|p| (p, Msg::Digest(digest.clone(), true))),
                     );
+                    let stream = Msg::Stream(self.streamable.clone());
+                    out.frames
+                        .extend(self.gossip_peers().into_iter().map(|p| (p, stream.clone())));
                 }
                 Cmd::SegAsks => self.seg_asks(&mut out),
                 Cmd::Fresh => self.fresh(&mut out),
@@ -1649,6 +1660,10 @@ impl Node {
                     self.store_dirty = true;
                 }
             }
+            Msg::Stream(set) => {
+                let restart = self.view.entry(from).map_or(0, |e| e.head.restart);
+                self.streams.insert(from, (now, restart, set));
+            }
             Msg::Block { .. }
             | Msg::BlockOk { .. }
             | Msg::BlockErr { .. }
@@ -1774,7 +1789,16 @@ impl Node {
 
     fn has(&self, d: u64, id: u64) -> bool {
         if d == self.me {
-            return self.marks.contains_key(&id);
+            return self.streamable.contains(&id);
+        }
+        if let Some((at, restart, set)) = self.streams.get(&d)
+            && self.now < at + FAIL_MS
+            && self
+                .view
+                .entry(d)
+                .is_some_and(|e| e.head.restart == *restart)
+        {
+            return set.contains(&id);
         }
         self.view
             .entry(d)
@@ -1807,6 +1831,20 @@ impl Node {
         Some(Pass { groups, live, want })
     }
 
+    fn copy_sender(
+        &self,
+        id: u64,
+        leads: bool,
+        set: &HolderSet,
+        ready: &BTreeSet<u64>,
+    ) -> Option<u64> {
+        if leads && self.streamable.contains(&id) {
+            Some(self.me)
+        } else {
+            repair::sender(set, |d| ready.contains(&d))
+        }
+    }
+
     pub fn plan(
         &self,
         now: u64,
@@ -1832,18 +1870,14 @@ impl Node {
         if self.stale.get(&id).is_some_and(|e| set.epoch < *e) || !self.live(now) {
             return (None, None);
         }
-        let ready: Vec<u64> = set
+        let ready: BTreeSet<u64> = set
             .holders
             .iter()
             .copied()
             .filter(|d| live(*d) && complete(id, *d) && self.live_of(now, *d))
             .collect();
         let leads = self.leads(now, id);
-        let sender = if leads {
-            Some(me)
-        } else {
-            repair::sender(set, |d| ready.contains(&d))
-        };
+        let sender = self.copy_sender(id, leads, set, &ready);
         if sender != Some(me) && !leads {
             return (None, None);
         }
@@ -1984,6 +2018,25 @@ impl Node {
             &self.reported(),
             self.ctl.floor.value,
         )
+    }
+
+    pub fn writable(&self) -> bool {
+        let me = self.me;
+        if !self.joined || !self.raft.meta().members.contains(&me) {
+            return false;
+        }
+        let Some(groups) = groups_of(self) else {
+            return false;
+        };
+        let Some(group) = groups.of(me) else {
+            return false;
+        };
+        let late: Vec<u64> = self.unreachable.keys().copied().collect();
+        let usable = group
+            .iter()
+            .filter(|&&h| h == me || (!late.contains(&h) && !self.view.absent(h)))
+            .count();
+        usable >= usize::from(controller::KEYED_MIN_COPIES) && group.contains(&me)
     }
 
     fn place(&mut self, id: u64, out: &mut Output) {
@@ -3004,6 +3057,7 @@ impl Node {
             self.replaced.extend(arm);
         }
         if !self.raft.is_leader() {
+            self.handover = None;
             if let Some(leader) = self.raft.leader() {
                 out.frames
                     .extend(self.lose.iter().map(|d| (leader, Msg::Lose(*d))));
@@ -3070,7 +3124,35 @@ impl Node {
             .or(add.map(|d| (ConfChangeType::AddLearnerNode, d)))
             .filter(|_| !self.raft.pending_conf());
         if let Some((kind, member)) = change {
+            if kind == ConfChangeType::RemoveNode && member == me && self.raft.is_leader() {
+                if self.handover.is_some_and(|until| now < until) {
+                    return false;
+                }
+                let target = meta.members.iter().copied().find(|m| {
+                    *m != me
+                        && !self.raft.learners().contains(m)
+                        && self.raft.caught_up(*m)
+                        && !view.absent(*m)
+                        && view.beat_age(*m, now).is_some_and(|a| a < HEARTBEAT_MS * 2)
+                        && {
+                            let (stop, drained, _) = flags(*m);
+                            !stop && !drained
+                        }
+                });
+                if self.handover.is_some() {
+                    self.raft.abort_transfer();
+                    self.handover = None;
+                } else if let Some(target) = target {
+                    self.raft.transfer_leader(target);
+                    self.handover = Some(now + HANDOVER_MS);
+                    self.flush(out);
+                    return false;
+                }
+            }
             self.change(kind, member, out);
+            if kind == ConfChangeType::RemoveNode && member == me {
+                self.handover = None;
+            }
             if !self.raft.pending_conf() {
                 return true;
             }
@@ -3251,6 +3333,188 @@ mod tests {
     }
 
     #[test]
+    fn a_local_segment_that_cannot_stream_is_not_offered() {
+        let mut n = node();
+        n.marks.insert(5, 0);
+        assert!(!n.holders_of(5).contains(&n.me));
+        assert!(n.marks.contains_key(&5));
+        n.streamable.insert(5);
+        assert!(n.holders_of(5).contains(&n.me));
+    }
+
+    #[test]
+    fn a_leader_that_cannot_stream_plans_the_copy_from_another_holder() {
+        let mut n = node();
+        n.marks.insert(5, 0);
+        let set = HolderSet {
+            segment: 5,
+            epoch: 1,
+            writer: 1,
+            holders: BTreeSet::from([1, 2]),
+        };
+        let ready = BTreeSet::from([2]);
+        assert_eq!(n.copy_sender(5, true, &set, &ready), Some(2));
+        n.streamable.insert(5);
+        assert_eq!(n.copy_sender(5, true, &set, &ready), Some(1));
+        assert_eq!(n.copy_sender(5, false, &set, &ready), Some(2));
+    }
+
+    #[test]
+    fn a_peer_stream_set_overrides_its_marks() {
+        let mut n = node();
+        n.view.merge(
+            &[Update {
+                disk: 2,
+                head: Head {
+                    restart: 1,
+                    heartbeat: 0,
+                    state: State::Alive,
+                },
+                body: Some((
+                    (1, 0),
+                    Body {
+                        marks: BTreeSet::from([5]),
+                        ..Body::default()
+                    },
+                )),
+            }],
+            0,
+            0,
+        );
+        assert!(n.holders_of(5).contains(&2));
+        let stream = |n: &mut Node, set: BTreeSet<u64>| {
+            n.step(
+                Input {
+                    now: 0,
+                    run: 0,
+                    cmds: Vec::new(),
+                    frames: vec![Inbound {
+                        from: 2,
+                        sent: 0,
+                        version: 0,
+                        msg: Msg::Stream(set),
+                    }],
+                    partial: false,
+                    pairs: BTreeSet::new(),
+                },
+                &mut |_, _, _| true,
+            );
+        };
+        stream(&mut n, BTreeSet::new());
+        assert!(!n.holders_of(5).contains(&2));
+        stream(&mut n, BTreeSet::from([5]));
+        assert!(n.holders_of(5).contains(&2));
+    }
+
+    #[test]
+    fn a_stream_set_from_a_different_restart_falls_back_to_marks() {
+        let mut n = node();
+        n.view.merge(
+            &[Update {
+                disk: 2,
+                head: Head {
+                    restart: 1,
+                    heartbeat: 0,
+                    state: State::Alive,
+                },
+                body: Some((
+                    (1, 0),
+                    Body {
+                        marks: BTreeSet::from([5]),
+                        ..Body::default()
+                    },
+                )),
+            }],
+            0,
+            0,
+        );
+        assert!(n.holders_of(5).contains(&2));
+        n.step(
+            Input {
+                now: 0,
+                run: 0,
+                cmds: Vec::new(),
+                frames: vec![Inbound {
+                    from: 2,
+                    sent: 0,
+                    version: 0,
+                    msg: Msg::Stream(BTreeSet::new()),
+                }],
+                partial: false,
+                pairs: BTreeSet::new(),
+            },
+            &mut |_, _, _| true,
+        );
+        assert!(!n.holders_of(5).contains(&2));
+        n.view.merge(
+            &[Update {
+                disk: 2,
+                head: Head {
+                    restart: 2,
+                    heartbeat: 0,
+                    state: State::Alive,
+                },
+                body: Some((
+                    (2, 0),
+                    Body {
+                        marks: BTreeSet::from([5]),
+                        ..Body::default()
+                    },
+                )),
+            }],
+            0,
+            0,
+        );
+        assert!(n.holders_of(5).contains(&2));
+    }
+
+    #[test]
+    fn an_expired_stream_set_falls_back_to_marks() {
+        let mut n = node();
+        n.view.merge(
+            &[Update {
+                disk: 2,
+                head: Head {
+                    restart: 1,
+                    heartbeat: 0,
+                    state: State::Alive,
+                },
+                body: Some((
+                    (1, 0),
+                    Body {
+                        marks: BTreeSet::from([5]),
+                        ..Body::default()
+                    },
+                )),
+            }],
+            0,
+            0,
+        );
+        n.step(
+            Input {
+                now: 0,
+                run: 0,
+                cmds: Vec::new(),
+                frames: vec![Inbound {
+                    from: 2,
+                    sent: 0,
+                    version: 0,
+                    msg: Msg::Stream(BTreeSet::new()),
+                }],
+                partial: false,
+                pairs: BTreeSet::new(),
+            },
+            &mut |_, _, _| true,
+        );
+        assert!(!n.holders_of(5).contains(&2));
+        n.step(
+            Input::cmd(FAIL_MS + 1, FAIL_MS + 1, Cmd::Guard),
+            &mut |_, _, _| true,
+        );
+        assert!(n.holders_of(5).contains(&2));
+    }
+
+    #[test]
     fn accept_loss_needs_a_long_absence_and_a_returning_node_clears_it() {
         let mut n = node();
         let head = |restart, state| Head {
@@ -3284,5 +3548,93 @@ mod tests {
             &mut |_, _, _| true,
         );
         assert!(n.lose.is_empty());
+    }
+
+    fn gate_groups(epoch: u64, size: u8, groups: Vec<Vec<u64>>) -> Groups {
+        Groups {
+            epoch,
+            size,
+            groups,
+            stand_ins: Vec::new(),
+        }
+    }
+
+    fn gate_node(members: &[u64], groups: Groups, joined: bool) -> Node {
+        let mut saved = Saved::default();
+        saved.meta.members = members.iter().copied().collect();
+        saved.meta.groups = groups;
+        let saved = Arc::new(saved);
+        let mut n = Node::new(
+            1,
+            0,
+            0,
+            1,
+            0,
+            View::new(1, 1, Body::default(), 0, 0),
+            Controller::new(true, controller::START, 1),
+            Control::restore(1, (*saved).clone()).expect("the state restores"),
+            saved,
+            Store::default(),
+        );
+        n.joined = joined;
+        n
+    }
+
+    fn gate_peer(n: &mut Node, disk: u64) {
+        n.view.merge(
+            &[Update {
+                disk,
+                head: Head {
+                    restart: 1,
+                    heartbeat: 0,
+                    state: State::Alive,
+                },
+                body: Some(((1, 0), Body::default())),
+            }],
+            0,
+            0,
+        );
+    }
+
+    fn gate_meta(n: &mut Node, edit: impl FnOnce(&mut verdandi_control::Meta)) {
+        let mut saved = n.raft.save().expect("save");
+        edit(&mut saved.meta);
+        n.raft = Control::restore(1, saved).expect("restore");
+    }
+
+    #[test]
+    fn the_write_gate_needs_a_copy_group_with_two_reachable_holders() {
+        let healthy = || {
+            let mut n = gate_node(&[1, 2], gate_groups(1, 2, vec![vec![1, 2]]), true);
+            gate_peer(&mut n, 2);
+            n
+        };
+        assert!(healthy().writable());
+        let mut n = healthy();
+        n.joined = false;
+        assert!(!n.writable());
+        let mut n = healthy();
+        gate_meta(&mut n, |meta| {
+            meta.members = BTreeSet::from([2]);
+        });
+        assert!(!n.writable());
+        let mut n = healthy();
+        gate_meta(&mut n, |meta| {
+            meta.groups = gate_groups(0, 2, vec![vec![1, 2]]);
+        });
+        assert!(!n.writable());
+        let mut n = gate_node(&[1, 2], gate_groups(1, 2, vec![vec![1]]), true);
+        gate_peer(&mut n, 2);
+        assert!(!n.writable());
+        let n = gate_node(&[1, 2], gate_groups(1, 2, vec![vec![1, 2]]), true);
+        assert!(!n.writable());
+        let mut n = healthy();
+        n.unreachable.insert(2, None);
+        assert!(!n.writable());
+        let mut n = healthy();
+        gate_meta(&mut n, |meta| {
+            meta.groups = gate_groups(1, 2, vec![vec![2, 3]]);
+        });
+        assert!(!n.writable());
     }
 }

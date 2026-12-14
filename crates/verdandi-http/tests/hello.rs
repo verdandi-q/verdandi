@@ -1,11 +1,11 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use reqwest::StatusCode;
 use tokio::net::TcpListener;
 use verdandi_core::auth::admin_token;
 use verdandi_http::{AuthView, Cluster, Node};
-use verdandi_net::{Hello, Reply, open_members, seal, seal_members};
+use verdandi_net::{Hello, Reply, WIRE_VERSION, open_members, seal, seal_members};
 
 const KEY: &[u8] = b"0123456789abcdef0123456789abcdef";
 
@@ -86,6 +86,41 @@ async fn a_valid_hello_gets_the_sealed_members_and_a_repeat_is_refused() {
         .members;
     assert_eq!(members, vec![(1, "10.0.0.1:7946".to_owned(), true)]);
     assert_eq!(post(&url, body).await.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn a_hello_reports_the_joiners_version() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let recorded = calls.clone();
+    let reply = seal_members(
+        KEY,
+        &Reply {
+            cluster: None,
+            members: vec![(1, "10.0.0.1:7946".into(), true)],
+        },
+    )
+    .unwrap();
+    let cluster = Arc::new(
+        Cluster::new(
+            KEY.to_vec(),
+            Box::new(move |_| reply.clone()),
+            Box::new(|| "{}".into()),
+        )
+        .with_auth(Box::new(|| AuthView {
+            users: Vec::new(),
+            roles: Vec::new(),
+            tokens: Vec::new(),
+        }))
+        .with_version(Box::new(move |id, wire| {
+            recorded.lock().unwrap().push((id, wire));
+        })),
+    );
+    let url = start(Some(cluster)).await;
+    let body = sealed(KEY, now_ms());
+    assert_eq!(post(&url, body.clone()).await.status(), StatusCode::OK);
+    assert_eq!(*calls.lock().unwrap(), [(7, WIRE_VERSION)]);
+    assert_eq!(post(&url, body).await.status(), StatusCode::CONFLICT);
+    assert_eq!(calls.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

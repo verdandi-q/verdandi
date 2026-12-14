@@ -165,6 +165,7 @@ pub struct Chunk {
 pub struct State {
     pub chunks: BTreeMap<Address, Chunk>,
     pub streams: BTreeMap<String, BTreeMap<MessageId, Address>>,
+    segments: BTreeSet<SegmentId>,
     timing: BTreeMap<Address, Timing>,
     tombstones: BTreeMap<String, MessageId>,
     groups: BTreeMap<String, GroupState>,
@@ -283,6 +284,7 @@ impl Core {
                         count,
                     },
                 );
+                self.state.segments.insert(start.segment);
                 self.state
                     .streams
                     .entry(stream.clone())

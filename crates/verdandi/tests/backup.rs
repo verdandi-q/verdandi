@@ -498,7 +498,11 @@ async fn a_holder_that_lost_its_segment_fetches_it_from_the_backup() {
     let wanted: BTreeSet<String> = (0..4).map(|n| format!("m{n}")).collect();
     for value in &wanted {
         until("a publish succeeds", async || {
-            a.handle.publish(vec![message(value)], None).await.ok()
+            let key = verdandi_store::engine::Key {
+                scope: "s".to_owned(),
+                key: value.clone(),
+            };
+            a.handle.publish(vec![message(value)], Some(key)).await.ok()
         })
         .await;
     }

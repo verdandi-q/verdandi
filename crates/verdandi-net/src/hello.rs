@@ -10,7 +10,7 @@ pub const HELLO_MAX: usize = 1024;
 pub const MEMBERS_MAX: usize = 64;
 const REPLY_MAX: usize = 16 * 1024;
 
-pub const WIRE_VERSION: u8 = 2;
+pub const WIRE_VERSION: u8 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {

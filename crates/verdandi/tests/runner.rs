@@ -1,9 +1,14 @@
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::ops::Bound;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tempfile::{TempDir, tempdir_in};
 use tokio::time::{sleep, timeout};
 use verdandi::runner::Runner;
+use verdandi_core::Timing;
+use verdandi_store::engine::{Engine, Error, NewMessage, OsRandom, WallClock};
+use verdandi_store::fs::RealFs;
 
 const KEY: &[u8] = b"cluster key";
 const BOUND: Duration = Duration::from_secs(60);
@@ -170,6 +175,56 @@ async fn a_truncated_state_file_stops_the_start() {
     std::fs::write(&file, &bytes[..bytes.len() / 2]).unwrap();
     let again = Runner::start(KEY, "127.0.0.1:0", Vec::new(), true, dir.path().into()).await;
     assert!(again.is_err());
+    drop(dir);
+    cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_publish_before_join_is_refused_and_stores_nothing() {
+    let dir = tempdir();
+    let store = dir.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let (engine, handle) = Engine::open(RealFs, &store, Arc::new(WallClock), Box::new(OsRandom))
+        .await
+        .unwrap();
+    let engine = tokio::spawn(engine.run());
+    let runner = Runner::launch(
+        KEY,
+        "127.0.0.1:0",
+        Vec::new(),
+        false,
+        dir.path().into(),
+        None,
+        Some(handle.clone()),
+    )
+    .await
+    .unwrap();
+    let started = Instant::now();
+    let result = handle
+        .publish(
+            vec![NewMessage {
+                stream: "s".to_owned(),
+                headers: vec![],
+                value: b"x".to_vec(),
+                timing: Timing::default(),
+            }],
+            None,
+        )
+        .await;
+    let elapsed = started.elapsed();
+    let stored = handle
+        .scan("s".to_owned(), Bound::Unbounded, 10)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&result, Err(Error::NotWritable)),
+        "expected Err(NotWritable), got {result:?} after {elapsed:?} with {} stored",
+        stored.len()
+    );
+    assert!(elapsed < Duration::from_secs(1), "publish took {elapsed:?}");
+    assert!(stored.is_empty(), "{} messages were stored", stored.len());
+    runner.stop().await;
+    engine.abort();
     drop(dir);
     cleanup();
 }

@@ -128,6 +128,8 @@ pub enum Error {
     Random,
     #[error("the block did not reach enough durable copies")]
     Unconfirmed,
+    #[error("the node has no copy group with two or more reachable holders for a write")]
+    NotWritable,
     #[error("a run of the log could not be read: {0}")]
     Unreadable(String),
     #[error("no group with this name exists")]
@@ -220,6 +222,10 @@ enum Command {
         messages: Vec<NewMessage>,
         key: Option<Key>,
         reply: Reply<Published>,
+    },
+    Writes {
+        open: bool,
+        reply: Reply<()>,
     },
     Take {
         take: Take,
@@ -463,6 +469,10 @@ impl Handle {
             reply,
         })
         .await
+    }
+
+    pub async fn writes(&self, open: bool) -> Result<(), Error> {
+        self.call(|reply| Command::Writes { open, reply }).await
     }
 
     pub async fn take(&self, take: Take) -> Result<Taken, Error> {
@@ -1022,6 +1032,7 @@ pub struct Engine<F: Fs> {
     flight: Option<Flight>,
     tickets: BTreeMap<u64, Ticket>,
     held: bool,
+    writes: bool,
     pushing_local: bool,
     unconfirmed: BTreeMap<(SegmentId, u64), Vec<u64>>,
     early: BTreeMap<(SegmentId, u64), (u32, u64)>,
@@ -1482,6 +1493,7 @@ impl<F: Fs + Clone> Engine<F> {
             flight: None,
             tickets: BTreeMap::new(),
             held: false,
+            writes: true,
             pushing_local: false,
             unconfirmed: BTreeMap::new(),
             early: BTreeMap::new(),
@@ -1802,6 +1814,10 @@ impl<F: Fs + Clone> Engine<F> {
                 key,
                 reply,
             } => self.publish(messages, key, reply),
+            Command::Writes { open, reply } => {
+                self.writes = open;
+                reply.send(Ok(())).ok();
+            }
             Command::Take { take, reply } => {
                 if let Err(Ok(Taken::Leased {
                     receipt, messages, ..
@@ -2511,6 +2527,10 @@ impl<F: Fs + Clone> Engine<F> {
                 return;
             }
         }
+        if !self.writes {
+            reply.send(Err(Error::NotWritable)).ok();
+            return;
+        }
         if self.floor {
             reply.send(Err(Error::NoSpace)).ok();
             return;
@@ -2582,30 +2602,7 @@ impl<F: Fs + Clone> Engine<F> {
             .and_then(|c| c.filter.as_deref())
             .and_then(|text| Filter::parse(text).ok());
         let index = &self.index;
-        let mut read = |at: Address, attempt: u32| {
-            let Some(location) = index.locate(at) else {
-                return Body::Gone;
-            };
-            match index::read(&location) {
-                Ok(messages) => {
-                    let offset = (at.position - location.start.position) as usize;
-                    match messages.get(offset).filter(|m| m.position == at.position) {
-                        Some(message) => {
-                            let value = message_document(
-                                message.id,
-                                &location.run.stream,
-                                attempt,
-                                &message.headers,
-                                &message.value,
-                            );
-                            Body::Read(Box::new(JsonDoc(value)))
-                        }
-                        None => Body::Gone,
-                    }
-                }
-                Err(_) => Body::Failed,
-            }
-        };
+        let mut read = |at: Address, attempt: u32| read_at(index, at, attempt);
         let (outcome, actions) = self
             .core
             .take_filtered(&request, now, filter.as_ref(), &mut read);
@@ -3210,7 +3207,12 @@ impl<F: Fs + Clone> Engine<F> {
         let Some(run) = self.index.remove(start) else {
             return;
         };
+        let dropped = start..Address {
+            position: start.position + run.count,
+            ..start
+        };
         self.core.drop_run(start);
+        self.drop_leased(|at| dropped.contains(&at));
         let damage = Damage {
             segment: start.segment,
             start: run.offset,
@@ -3637,11 +3639,7 @@ impl<F: Fs + Clone> Engine<F> {
             if let Some(file) = self.take_parquet(&segment) {
                 self.retire(segment, file.path);
             }
-            for leased in self.leased.values_mut() {
-                leased.1.retain(|_, (at, _)| at.segment != segment);
-            }
         }
-        self.leased.retain(|_, (_, ids)| !ids.is_empty());
         self.core.set_led(segments)
     }
 
@@ -4038,10 +4036,18 @@ impl<F: Fs + Clone> Engine<F> {
                             },
                         );
                     }
-                    None => self.core.drop_run(Address {
-                        segment,
-                        position: start,
-                    }),
+                    None => {
+                        let first = Address {
+                            segment,
+                            position: start,
+                        };
+                        let dropped = first..Address {
+                            position: start + run.count,
+                            ..first
+                        };
+                        self.core.drop_run(first);
+                        self.drop_leased(|at| dropped.contains(&at));
+                    }
                 }
             }
             if runs.is_empty() {
@@ -4130,8 +4136,16 @@ impl<F: Fs + Clone> Engine<F> {
 
     fn drop_segment(&mut self, segment: SegmentId) {
         self.core.drop_segment(segment);
+        self.drop_leased(|at| at.segment == segment);
         self.damage.retain(|d| d.segment != segment);
         self.fields.remove_segment(segment);
+    }
+
+    fn drop_leased(&mut self, gone: impl Fn(Address) -> bool) {
+        self.leased.retain(|_, (_, ids)| {
+            ids.retain(|_, (at, _)| !gone(*at));
+            !ids.is_empty()
+        });
     }
 
     fn compaction_damage(
@@ -4143,21 +4157,31 @@ impl<F: Fs + Clone> Engine<F> {
             reply.send(result.is_ok()).ok();
         }));
         for (segments, range) in ranges {
-            let hits: Vec<Address> = segments
+            let hits: Vec<(Address, u32)> = segments
                 .iter()
                 .flat_map(|segment| {
                     self.index
                         .runs(*segment)
                         .filter(|(_, run)| range.contains(&run.offset))
-                        .map(|(position, _)| Address {
-                            segment: *segment,
-                            position,
+                        .map(|(position, run)| {
+                            (
+                                Address {
+                                    segment: *segment,
+                                    position,
+                                },
+                                run.count,
+                            )
                         })
                 })
                 .collect();
-            for start in hits {
+            for (start, count) in hits {
                 self.index.remove(start);
+                let dropped = start..Address {
+                    position: start.position + count,
+                    ..start
+                };
                 self.core.drop_run(start);
+                self.drop_leased(|at| dropped.contains(&at));
             }
             for segment in segments {
                 let damage = Damage {
@@ -4459,6 +4483,31 @@ impl<F: Fs + Clone> Engine<F> {
     }
 }
 
+fn read_at(index: &Index, at: Address, attempt: u32) -> Body<'static> {
+    let Some(location) = index.locate(at) else {
+        return Body::Failed;
+    };
+    match index::read(&location) {
+        Ok(messages) => {
+            let offset = (at.position - location.start.position) as usize;
+            match messages.get(offset).filter(|m| m.position == at.position) {
+                Some(message) => {
+                    let value = message_document(
+                        message.id,
+                        &location.run.stream,
+                        attempt,
+                        &message.headers,
+                        &message.value,
+                    );
+                    Body::Read(Box::new(JsonDoc(value)))
+                }
+                None => Body::Failed,
+            }
+        }
+        Err(_) => Body::Failed,
+    }
+}
+
 fn settled_key(record: &Record) -> Option<(String, Address)> {
     match record {
         Record::Ack { group, address, .. } | Record::Failure { group, address, .. } => {
@@ -4570,6 +4619,41 @@ mod tests {
     use std::sync::Mutex;
     use verdandi_core::bounds::Kind;
     use verdandi_query::writer::{LeafStats, Row, Stats, StreamStats, Written, write};
+
+    #[test]
+    fn a_missing_local_entry_reads_as_failed() {
+        let at = Address {
+            segment: SegmentId {
+                incarnation: 7,
+                seq: 3,
+            },
+            position: 11,
+        };
+        assert!(matches!(read_at(&Index::default(), at, 1), Body::Failed));
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let file = RealFs.create(&tmp.path().join("run")).expect("run file");
+        let id = MessageId::new(1_000, 7, 1).expect("id");
+        let mut index = Index::default();
+        index.add(at.segment, Arc::new(file));
+        index.insert(
+            Address {
+                segment: at.segment,
+                position: 10,
+            },
+            Run {
+                stream: "s".to_owned(),
+                offset: 0,
+                len: 0,
+                count: 1,
+                crc: 0,
+                first_id: id,
+                last_id: id,
+            },
+        );
+        assert!(matches!(read_at(&index, at, 1), Body::Failed));
+    }
 
     #[test]
     fn a_waiter_whose_request_has_gone_is_removed_at_the_next_tick() {

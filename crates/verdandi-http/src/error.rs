@@ -108,6 +108,11 @@ impl From<Error> for Fail {
                 text,
                 "answer a message that was published with await=reply: POST /s/{stream}?await=reply",
             ),
+            Error::NotWritable => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                text,
+                "retry: the load balancer sends the request to another node",
+            ),
             Error::Unconfirmed => Self::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 text,

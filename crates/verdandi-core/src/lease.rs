@@ -208,25 +208,11 @@ impl Core {
 
     pub fn set_led(&mut self, segments: BTreeSet<SegmentId>) -> Vec<Action> {
         let old = self.led.replace(segments.clone()).unwrap_or_default();
-        for lost in old.difference(&segments) {
-            self.drop_leases(*lost);
-        }
         if segments.is_subset(&old) {
             return Vec::new();
         }
         let groups: Vec<String> = self.waiters.keys().cloned().collect();
         groups.iter().flat_map(|g| self.wake_all(g)).collect()
-    }
-
-    pub fn drop_leases(&mut self, segment: SegmentId) {
-        for lease in self.leases.values_mut() {
-            lease.ids.retain(|_, (at, _)| at.segment != segment);
-        }
-        self.leases.retain(|_, l| !l.ids.is_empty());
-        for mem in self.mem.values_mut() {
-            mem.holds
-                .retain(|at, hold| at.segment != segment || !matches!(hold, Hold::Leased(_)));
-        }
     }
 
     pub fn release(&mut self, receipt: Receipt, ids: &[MessageId]) -> Vec<Action> {

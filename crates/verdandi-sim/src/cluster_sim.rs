@@ -115,6 +115,7 @@ pub struct World {
     pub now_ms: u64,
     pub run_ms: u64,
     pub drop: f64,
+    pub drop_timeout_now: bool,
     pub loss: f64,
     pub slow_ms: u64,
     pub link_ms: u64,
@@ -206,6 +207,7 @@ impl World {
             now_ms: 0,
             run_ms: 0,
             drop: 0.0,
+            drop_timeout_now: false,
             loss: 0.0,
             slow_ms: 0,
             link_ms: 200,
@@ -603,6 +605,7 @@ impl World {
         {
             node.writers.insert(*id, s.writer);
             node.marks.insert(*id, s.marks[&disk]);
+            node.streamable.insert(*id);
             node.born.insert(*id, s.born_ms);
             if s.holders.holders.contains(&disk) {
                 node.named
@@ -678,8 +681,14 @@ impl World {
         }
         if let Some(node) = self.nodes.get_mut(&n) {
             match mark {
-                Some(m) => node.marks.insert(id, m),
-                None => node.marks.remove(&id),
+                Some(m) => {
+                    node.marks.insert(id, m);
+                    node.streamable.insert(id);
+                }
+                None => {
+                    node.marks.remove(&id);
+                    node.streamable.remove(&id);
+                }
             };
         }
     }
@@ -790,6 +799,7 @@ impl World {
         let Some(mut node) = self.nodes.remove(&disk) else {
             return Vec::new();
         };
+        node.streamable = node.marks.keys().copied().collect();
         let out = node.step(input, &mut |to, msg, version| {
             self.send_at(disk, to, msg, version)
         });
@@ -2223,6 +2233,15 @@ impl World {
     }
 
     fn send_at(&mut self, from: u64, to: u64, msg: Msg, version: u64) -> bool {
+        if self.drop_timeout_now
+            && matches!(
+                &msg,
+                Msg::Raft(m)
+                    if m.get_msg_type() == raft::eraftpb::MessageType::MsgTimeoutNow
+            )
+        {
+            return false;
+        }
         let protocol = !matches!(msg, Msg::Gossip(..) | Msg::Ping(_) | Msg::Pong(..));
         let relayed = msg.relayable() && self.relays(from, to);
         if !(relayed || self.sends(from, to))
@@ -2608,5 +2627,74 @@ mod tests {
         let current = frame(&w, term);
         w.receive(current);
         assert_eq!(w.nodes[&to].fresh.len(), 1);
+    }
+
+    #[test]
+    fn a_segment_published_after_boot_is_streamable_on_its_holders() {
+        let mut w = World::new(3);
+        w.start(3, 3, 25 * HOUR_MS);
+        let id = w.publish().expect("a segment is published");
+        w.advance(30_000);
+        for node in w.nodes.values() {
+            assert_eq!(
+                node.streamable,
+                node.marks.keys().copied().collect::<BTreeSet<_>>()
+            );
+        }
+        assert!(w.nodes.values().any(|n| n.marks.contains_key(&id)));
+    }
+
+    #[test]
+    fn a_stopping_control_leader_hands_over_leadership() {
+        let mut w = World::new(3);
+        w.start(3, 3, 25 * HOUR_MS);
+        while w.raft_leader().is_none() {
+            w.advance(STEP_MS);
+        }
+        let leader = w.raft_leader().expect("a control leader exists");
+        w.stop(leader);
+        w.advance(2_000);
+        assert!(
+            w.nodes
+                .iter()
+                .any(|(id, n)| *id != leader && n.raft.is_leader())
+        );
+    }
+
+    #[test]
+    fn a_lost_leadership_transfer_falls_back_to_self_removal() {
+        let mut w = World::new(3);
+        w.start(3, 3, 25 * HOUR_MS);
+        while w.raft_leader().is_none() {
+            w.advance(STEP_MS);
+        }
+        let stopped = w.raft_leader().expect("a control leader exists");
+        w.drop_timeout_now = true;
+        w.stop(stopped);
+        w.advance(500);
+        w.advance(12_000);
+        w.drop_timeout_now = false;
+        let leader = w.raft_leader();
+        assert!(
+            leader != Some(stopped) || !w.in_list(stopped),
+            "the stopped leader {stopped} stayed leader and in the member list"
+        );
+    }
+
+    #[test]
+    fn a_stopping_control_leader_hands_over_in_a_two_voter_cluster() {
+        let mut w = World::new(2);
+        let ids = w.start(2, 2, 25 * HOUR_MS);
+        while w.raft_leader().is_none() {
+            w.advance(STEP_MS);
+        }
+        let leader = w.raft_leader().expect("a control leader exists");
+        let other = ids
+            .into_iter()
+            .find(|id| *id != leader)
+            .expect("a second voter exists");
+        w.stop(leader);
+        w.advance(2_000);
+        assert!(w.nodes[&other].raft.is_leader());
     }
 }

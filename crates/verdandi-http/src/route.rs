@@ -128,8 +128,8 @@ impl Route {
                     .ok()
                     .and_then(|text| STANDARD.decode(text).ok())
                     .unwrap_or_default();
-                let hello = match cluster.accept(&sealed) {
-                    Ok((hello, _)) => hello,
+                let (hello, wire) = match cluster.accept(&sealed) {
+                    Ok((hello, wire, _)) => (hello, wire),
                     Err(fail) => {
                         error.get_or_insert(fail);
                         continue;
@@ -147,6 +147,9 @@ impl Route {
                     continue;
                 }
                 hop = true;
+                if let Some(version) = &cluster.version {
+                    version(hello.node, wire);
+                }
                 break;
             }
             if hop {
@@ -317,6 +320,7 @@ impl Route {
 mod tests {
     use super::*;
     use verdandi_core::keys::Keys;
+    use verdandi_net::WIRE_VERSION;
     use verdandi_net::open_any_with_key;
 
     const KEY: &[u8; 32] = b"0123456789abcdef0123456789abcdef";
@@ -384,6 +388,54 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(route.hop);
+    }
+
+    #[test]
+    fn a_valid_hop_reports_the_origin_wire_version() {
+        let path = fingerprint("GET", "/s/orders");
+        let recorder: Arc<std::sync::Mutex<Vec<(u64, u8)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = recorder.clone();
+        let cluster = Cluster::new_with_sealer(
+            Keys::single(KEY.to_vec()),
+            Box::new(|_, _| Vec::new()),
+            Box::new(String::new),
+        )
+        .with_peers(Box::new(peers))
+        .with_version(Box::new(move |id, wire| {
+            seen.lock().unwrap().push((id, wire));
+        }));
+        let headers = hop_headers(&sealed_hop(ME, path, now_ms()), path);
+        assert!(
+            Route::of(Some(Extension(Arc::new(cluster))), &headers)
+                .unwrap()
+                .unwrap()
+                .hop
+        );
+        assert_eq!(*recorder.lock().unwrap(), [(ME, WIRE_VERSION)]);
+    }
+
+    #[test]
+    fn a_refused_hop_does_not_report_a_version() {
+        let path = fingerprint("GET", "/s/orders");
+        let recorder: Arc<std::sync::Mutex<Vec<(u64, u8)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = recorder.clone();
+        let cluster = Cluster::new_with_sealer(
+            Keys::single(KEY.to_vec()),
+            Box::new(|_, _| Vec::new()),
+            Box::new(String::new),
+        )
+        .with_peers(Box::new(peers))
+        .with_version(Box::new(move |id, wire| {
+            seen.lock().unwrap().push((id, wire));
+        }));
+        let headers = hop_headers(&sealed_hop(ME + 1, path, now_ms()), path);
+        assert_eq!(
+            refused(Route::of(Some(Extension(Arc::new(cluster))), &headers)),
+            StatusCode::FORBIDDEN
+        );
+        assert!(recorder.lock().unwrap().is_empty());
     }
 
     #[test]

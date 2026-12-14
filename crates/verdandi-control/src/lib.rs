@@ -812,6 +812,14 @@ impl Control {
         self.node.campaign()
     }
 
+    pub fn transfer_leader(&mut self, to: u64) {
+        self.node.transfer_leader(to);
+    }
+
+    pub fn abort_transfer(&mut self) {
+        self.node.raft.abort_leader_transfer();
+    }
+
     pub fn pending_conf(&self) -> bool {
         self.node.raft.has_pending_conf()
     }

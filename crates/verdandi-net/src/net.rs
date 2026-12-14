@@ -13,11 +13,11 @@ use verdandi_core::chaos::{Chaos, Spec};
 use verdandi_core::keys::Keys;
 use verdandi_node::Msg;
 
-use crate::hello::WIRE_VERSION;
 use crate::link::{Link, Reader, Writer};
 use crate::{ClusterId, MAX_FRAME};
 
 pub const FRAME_VERSION: u8 = 0xFF;
+const PREFIX_FROM: u8 = 2;
 
 const QUEUE: usize = 1024;
 const INBOUND: usize = 4096;
@@ -214,6 +214,10 @@ impl Net {
 
     pub fn set_version(&self, id: u64, version: u8) {
         self.0.versions.lock().unwrap().insert(id, version);
+    }
+
+    pub fn version(&self, id: u64) -> u8 {
+        self.0.version(id)
     }
 
     pub fn set_chaos(&self, chaos: Arc<Chaos>) {
@@ -581,7 +585,7 @@ impl Inner {
 }
 
 fn frame(bytes: &[u8], version: u8) -> Vec<u8> {
-    if version >= WIRE_VERSION {
+    if version >= PREFIX_FROM {
         let mut framed = Vec::with_capacity(bytes.len() + 1);
         framed.push(FRAME_VERSION);
         framed.extend_from_slice(bytes);

@@ -2,6 +2,7 @@
 #[allow(dead_code)]
 mod kit;
 
+use std::ops::Bound;
 use std::time::{Duration, UNIX_EPOCH};
 
 use kit::{boot, call, ids, read_until, refused, start, taken};
@@ -635,5 +636,37 @@ async fn ttl_message_is_not_delivered_after_expiry_and_is_dead_once_with_its_ori
     }
     let once = call(node.get("/s/s.dead.g")).await;
     assert_eq!(taken(&once).len(), 1, "{}", once.body);
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn a_closed_write_gate_answers_503_and_stores_nothing() {
+    let (_dir, node) = boot().await;
+    node.handle.writes(false).await.expect("close");
+    let reply = call(node.post("/s/x", "1")).await;
+    refused(&reply, StatusCode::SERVICE_UNAVAILABLE);
+    let error = reply.body["error"].as_str().expect("error");
+    let next = reply.body["next"].as_str().expect("next");
+    assert!(error.contains("copy group"), "{error}");
+    assert!(next.contains("retry"), "{next}");
+    let bulk = call(node.post("/bulk", r#"[{"stream":"x","value":1}]"#)).await;
+    refused(&bulk, StatusCode::SERVICE_UNAVAILABLE);
+    let keyed = call(node.post("/s/x", "1").header("Idempotency-Key", "k1")).await;
+    refused(&keyed, StatusCode::SERVICE_UNAVAILABLE);
+    let stored = node
+        .handle
+        .scan("x".to_owned(), Bound::Unbounded, 10)
+        .await
+        .unwrap();
+    assert!(stored.is_empty(), "{} messages were stored", stored.len());
+    node.handle.writes(true).await.expect("open");
+    let ok = call(node.post("/s/x", "1").header("Idempotency-Key", "k1")).await;
+    assert_eq!(ok.status, StatusCode::CREATED, "{}", ok.body);
+    let stored = node
+        .handle
+        .scan("x".to_owned(), Bound::Unbounded, 10)
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 1);
     node.stop().await;
 }

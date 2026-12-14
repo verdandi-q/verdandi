@@ -188,6 +188,7 @@ impl Core {
             }
             false
         });
+        state.segments.remove(&segment);
         state.timing.retain(|at, _| at.segment != segment);
         for g in state.groups.values_mut() {
             g.acked.remove(&segment);
@@ -205,6 +206,10 @@ impl Core {
             mem.delivered.retain(|at, _| at.segment != segment);
             mem.due.retain(|(_, at)| at.segment != segment);
         }
+        for lease in self.leases.values_mut() {
+            lease.ids.retain(|_, (at, _)| at.segment != segment);
+        }
+        self.leases.retain(|_, lease| !lease.ids.is_empty());
     }
 
     pub fn drop_run(&mut self, start: Address) {
@@ -219,6 +224,17 @@ impl Core {
             if starts.is_empty() {
                 state.streams.remove(&chunk.stream);
             }
+        }
+        let first = Address {
+            segment: start.segment,
+            position: 0,
+        };
+        let last = Address {
+            segment: start.segment,
+            position: u32::MAX,
+        };
+        if state.chunks.range(first..=last).next().is_none() {
+            state.segments.remove(&start.segment);
         }
         let run = start..Address {
             position: start.position + chunk.count,
@@ -236,6 +252,10 @@ impl Core {
             mem.delivered.retain(|at, _| !run.contains(at));
             mem.due.retain(|(_, at)| !run.contains(at));
         }
+        for lease in self.leases.values_mut() {
+            lease.ids.retain(|_, (at, _)| !run.contains(at));
+        }
+        self.leases.retain(|_, lease| !lease.ids.is_empty());
     }
 }
 
@@ -337,7 +357,7 @@ mod tests {
                 },
                 5
             ),
-            Ok(Vec::new())
+            Err(crate::lease::SettleError::UnknownReceipt)
         );
     }
 
@@ -637,7 +657,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dropped_id_settles_as_settled_before_with_no_change() {
+    fn a_dropped_id_is_refused_and_its_neighbour_still_settles() {
         let mut core = Core::new(INC);
         publish(&mut core, "s", addr(1, 0), 1, 1);
         publish(&mut core, "s", addr(2, 0), 2, 1);
@@ -649,7 +669,7 @@ mod tests {
         };
         assert_eq!(
             core.settle(Receipt(1), &ack(handed[0].id), 4),
-            Ok(Vec::new())
+            Err(crate::lease::SettleError::UnknownId(handed[0].id))
         );
         assert_eq!(
             core.settle(Receipt(1), &ack(handed[1].id), 4)
@@ -657,6 +677,48 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn a_settle_after_the_dropped_segment_is_refused() {
+        let mut core = Core::new(INC);
+        publish(&mut core, "s", addr(1, 0), 1, 1);
+        let handed = take(&mut core, "g", "s", 1, 1, 10);
+        core.drop_segment(seg(1));
+        assert_eq!(
+            core.ack_all(Receipt(1), 20),
+            Err(crate::lease::SettleError::UnknownReceipt)
+        );
+        assert_eq!(
+            core.settle(
+                Receipt(1),
+                &crate::lease::Settle {
+                    ack: vec![handed[0].id],
+                    ..Default::default()
+                },
+                20
+            ),
+            Err(crate::lease::SettleError::UnknownReceipt)
+        );
+        assert!(core.mem["g"].holds.is_empty());
+
+        let mut core = Core::new(INC);
+        publish(&mut core, "s", addr(1, 0), 1, 1);
+        publish(&mut core, "s", addr(2, 0), 2, 1);
+        let handed = take(&mut core, "g", "s", 2, 1, 10);
+        core.drop_segment(seg(1));
+        assert_eq!(
+            core.settle(
+                Receipt(1),
+                &crate::lease::Settle {
+                    ack: vec![handed[0].id],
+                    ..Default::default()
+                },
+                20
+            ),
+            Err(crate::lease::SettleError::UnknownId(handed[0].id))
+        );
+        assert_eq!(core.ack_all(Receipt(1), 20).unwrap().len(), 1);
     }
 
     #[test]

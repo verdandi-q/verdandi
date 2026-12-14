@@ -15,7 +15,7 @@ use verdandi_core::auth::{
 use verdandi_core::chaos::Chaos;
 use verdandi_core::group::GroupStats;
 use verdandi_core::keys::{Keys, fingerprint};
-use verdandi_net::{Hello, open_any_with_key};
+use verdandi_net::{Hello, open_any_versioned};
 
 use crate::auth::{AuthFn, ProposeFn, RandomFn};
 use crate::error::Fail;
@@ -39,6 +39,7 @@ type ZonesFn = Box<dyn Fn() -> (usize, usize) + Send + Sync>;
 type FailingFn = Box<dyn Fn() -> Vec<(String, usize)> + Send + Sync>;
 type GroupsFn = Box<dyn Fn() -> Vec<(String, GroupStats)> + Send + Sync>;
 type SealerFn = Box<dyn Fn(Hello, &[u8]) -> Vec<u8> + Send + Sync>;
+type VersionFn = Box<dyn Fn(u64, u8) + Send + Sync>;
 
 pub type AuditFn = Box<dyn Fn(String) + Send + Sync>;
 
@@ -49,6 +50,7 @@ pub struct Cluster {
     hello: SealerFn,
     status: Box<dyn Fn() -> String + Send + Sync>,
     seen: Mutex<HashMap<u64, Instant>>,
+    pub(crate) version: Option<VersionFn>,
     pub(crate) health: Option<Health>,
     pub(crate) ask: Option<crate::nodes::Ask>,
     pub(crate) chaos: Option<Arc<Chaos>>,
@@ -94,6 +96,7 @@ impl Cluster {
             hello,
             status,
             seen: Mutex::default(),
+            version: None,
             health: None,
             ask: None,
             chaos: None,
@@ -116,6 +119,11 @@ impl Cluster {
 
     pub fn with_health(mut self, health: Health) -> Cluster {
         self.health = Some(health);
+        self
+    }
+
+    pub fn with_version(mut self, version: VersionFn) -> Cluster {
+        self.version = Some(version);
         self
     }
 
@@ -259,9 +267,9 @@ impl Cluster {
         Some((fingerprint(&self.key.current), fingerprint(next)))
     }
 
-    pub(crate) fn accept(&self, sealed: &[u8]) -> Result<(Hello, &[u8]), Fail> {
+    pub(crate) fn accept(&self, sealed: &[u8]) -> Result<(Hello, u8, &[u8]), Fail> {
         let bad = || refuse(StatusCode::BAD_REQUEST, "the hello is not valid");
-        let (hello, key) = open_any_with_key(&self.key, sealed).map_err(|_| bad())?;
+        let (hello, wire, key) = open_any_versioned(&self.key, sealed).map_err(|_| bad())?;
         let now = u64::try_from(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -271,7 +279,7 @@ impl Cluster {
         if hello.sent_ms.abs_diff(now) > SKEW_MS {
             return Err(refuse(StatusCode::BAD_REQUEST, "the hello clock is off"));
         }
-        Ok((hello, key))
+        Ok((hello, wire, key))
     }
 
     fn fresh(&self, sealed: &[u8]) -> bool {
@@ -327,7 +335,7 @@ pub async fn hello(
     Extension(cluster): Extension<Arc<Cluster>>,
     body: Bytes,
 ) -> Result<impl IntoResponse, Fail> {
-    let (hello, key) = cluster.accept(&body)?;
+    let (hello, wire, key) = cluster.accept(&body)?;
     if !cluster.fresh(&body) {
         return Err(refuse(
             StatusCode::CONFLICT,
@@ -336,6 +344,9 @@ pub async fn hello(
     }
     if hello.addr == HOP_ADDR || hello.addr.starts_with("hop:") {
         return Err(refuse(StatusCode::BAD_REQUEST, "the hello is not valid"));
+    }
+    if let Some(version) = &cluster.version {
+        version(hello.node, wire);
     }
     let reply = (cluster.hello)(hello, key);
     if reply.is_empty() {

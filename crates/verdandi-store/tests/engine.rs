@@ -3152,7 +3152,7 @@ fn a_replica_is_sealed_when_it_leaves_the_open_foreign_set() {
 }
 
 #[test]
-fn a_replica_segment_is_taken_only_while_led_and_a_lost_lease_comes_back() {
+fn a_lost_leadership_keeps_a_live_lease_until_settle() {
     let rt = runtime();
     let clock = TestClock::new(1_000);
     let (fs_a, fs_b) = (FaultFs::new(83, 1 << 40), FaultFs::new(84, 1 << 40));
@@ -3198,16 +3198,99 @@ fn a_replica_segment_is_taken_only_while_led_and_a_lost_lease_comes_back() {
         .expect("unlead");
     let (_, none) = leased(rt.block_on(b.handle.take(take("g", "s", 10))));
     assert!(none.is_empty());
-    assert_eq!(
-        rt.block_on(b.handle.settle(first, SettleBy::All)),
-        Err(Error::Refused(SettleError::UnknownReceipt))
-    );
+    assert_eq!(rt.block_on(b.handle.settle(first, SettleBy::All)), Ok(()));
     rt.block_on(b.handle.lead(BTreeSet::from([segment]), u64::MAX))
         .expect("lead");
     let (_, again) = leased(rt.block_on(b.handle.take(take("g", "s", 10))));
-    assert_eq!(again.len(), 1);
+    assert!(again.is_empty());
     stop(&rt, b).expect("stop b");
     stop(&rt, a).expect("stop a");
+}
+
+#[test]
+fn a_lost_leadership_lease_expires_at_its_ttl() {
+    let rt = runtime();
+    let clock = TestClock::new(1_000);
+    let fs = FaultFs::new(87, 1 << 40);
+    let node = boot(&rt, &fs, Path::new(DATA), &clock);
+    publish(&rt, &node, "s", &[b"one"]);
+    let segment = scanned(&rt, &node)[0].1.segment;
+    rt.block_on(node.handle.lead(BTreeSet::from([segment]), u64::MAX))
+        .expect("lead");
+    let (receipt, got) = leased(rt.block_on(node.handle.take(take("g", "s", 10))));
+    assert_eq!(got.len(), 1);
+    rt.block_on(node.handle.lead(BTreeSet::new(), u64::MAX))
+        .expect("unlead");
+    clock.advance(LEASE + 1);
+    rt.block_on(async { tokio::time::sleep(Duration::from_millis(200)).await });
+    let stats = rt
+        .block_on(node.handle.group_stats("g".to_owned()))
+        .expect("stats")
+        .expect("group");
+    assert_eq!(stats.in_flight, 0);
+    assert_eq!(
+        rt.block_on(node.handle.settle(receipt, SettleBy::All)),
+        Err(Error::Refused(SettleError::UnknownReceipt))
+    );
+    rt.block_on(node.handle.lead(BTreeSet::from([segment]), u64::MAX))
+        .expect("lead");
+    let (_, again) = leased(rt.block_on(node.handle.take(take("g", "s", 10))));
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].handed.attempt, 2);
+    let stats = rt
+        .block_on(node.handle.group_stats("g".to_owned()))
+        .expect("stats")
+        .expect("group");
+    assert_eq!(stats.in_flight, 1);
+    stop(&rt, node).expect("stop node");
+}
+
+#[test]
+fn a_reply_after_a_lost_leadership_settles() {
+    let rt = runtime();
+    let fs = FaultFs::new(95, 1 << 40);
+    let clock = TestClock::new(1_000);
+    let node = boot(&rt, &fs, Path::new(DATA), &clock);
+    let awaited = NewMessage {
+        stream: "s".to_owned(),
+        headers: vec![("vd-await".to_owned(), verdandi_core::answers::prefix("s"))],
+        value: b"question".to_vec(),
+        timing: Timing::default(),
+    };
+    let published = rt
+        .block_on(node.handle.publish(vec![awaited], None))
+        .expect("publish");
+    let id = verdandi_core::nth_id(published.first, 0).expect("id");
+    let segment = scanned(&rt, &node)[0].1.segment;
+    rt.block_on(node.handle.lead(BTreeSet::from([segment]), u64::MAX))
+        .expect("lead");
+    let (receipt, got) = leased(rt.block_on(node.handle.take(take("g", "s", 10))));
+    assert_eq!(ids(&got), [id]);
+    rt.block_on(node.handle.lead(BTreeSet::new(), u64::MAX))
+        .expect("unlead");
+    let settled = rt.block_on(
+        node.handle
+            .settle_reply(receipt, ack(&[id]), b"answer".to_vec()),
+    );
+    assert_eq!(settled, Ok(None));
+    let found = rt
+        .block_on(node.handle.scan("s".to_owned(), Bound::Unbounded, 100))
+        .expect("scan");
+    let answers: Vec<Message> = found
+        .iter()
+        .filter_map(|d| read_one(&rt, &node, d))
+        .filter(|m| m.headers.iter().any(|(n, _)| n == "vd-reply-to"))
+        .collect();
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].value, b"answer");
+    assert_eq!(
+        answers[0].headers,
+        vec![(
+            "vd-reply-to".to_owned(),
+            format!("{}{id}", verdandi_core::answers::prefix("s"))
+        )]
+    );
+    stop(&rt, node).expect("stop node");
 }
 
 #[test]
@@ -3408,4 +3491,59 @@ fn all_group_stats_matches_the_stats_of_each_group() {
         assert_eq!(*stats, one);
     }
     stop(&rt, a).expect("stop a");
+}
+
+#[test]
+fn a_closed_write_gate_refuses_publish_without_storing() {
+    let rt = runtime();
+    let clock = TestClock::new(1_000);
+    let fs = FaultFs::new(205, 1 << 40);
+    let node = boot(&rt, &fs, Path::new(DATA), &clock);
+    let key = |name: &str| {
+        Some(Key {
+            scope: "s".to_owned(),
+            key: name.to_owned(),
+        })
+    };
+    rt.block_on(node.handle.writes(false)).expect("close");
+    let refused = rt.block_on(node.handle.publish(vec![message("s", b"x")], None));
+    assert_eq!(refused, Err(Error::NotWritable));
+    let stored = rt
+        .block_on(node.handle.scan("s".to_owned(), Bound::Unbounded, 10))
+        .expect("scan");
+    assert!(stored.is_empty());
+    assert_eq!(
+        rt.block_on(node.handle.streams()).expect("streams"),
+        Vec::<String>::new()
+    );
+    rt.block_on(node.handle.writes(true)).expect("open");
+    let first = rt
+        .block_on(node.handle.publish(vec![message("s", b"x")], key("k")))
+        .expect("publish");
+    assert!(!first.repeat);
+    rt.block_on(node.handle.writes(false)).expect("close");
+    let repeat = rt
+        .block_on(node.handle.publish(vec![message("s", b"x")], key("k")))
+        .expect("repeat");
+    assert!(repeat.repeat);
+    let stored = rt
+        .block_on(node.handle.scan("s".to_owned(), Bound::Unbounded, 10))
+        .expect("scan");
+    assert_eq!(stored.len(), 1);
+    let refused = rt.block_on(node.handle.publish(vec![message("s", b"y")], key("k2")));
+    assert_eq!(refused, Err(Error::NotWritable));
+    let stored = rt
+        .block_on(node.handle.scan("s".to_owned(), Bound::Unbounded, 10))
+        .expect("scan");
+    assert_eq!(stored.len(), 1);
+    rt.block_on(node.handle.writes(true)).expect("open");
+    let next = rt
+        .block_on(node.handle.publish(vec![message("s", b"y")], key("k3")))
+        .expect("publish");
+    assert!(!next.repeat);
+    let stored = rt
+        .block_on(node.handle.scan("s".to_owned(), Bound::Unbounded, 10))
+        .expect("scan");
+    assert_eq!(stored.len(), 2);
+    stop(&rt, node).expect("clean stop");
 }
