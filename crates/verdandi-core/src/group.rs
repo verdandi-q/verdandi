@@ -185,6 +185,24 @@ enum Found {
 
 type Candidate = (Address, MessageId, String, Found);
 
+enum Eligibility {
+    Hidden,
+    Wait(u64),
+    Dead(Reason),
+    Ready(u32),
+}
+
+enum Flow {
+    Continue,
+    StopStream,
+    StopAll,
+}
+
+struct GroupView<'a> {
+    g: &'a GroupState,
+    mem: Option<&'a GroupMem>,
+}
+
 struct ScanCtx<'a> {
     g: &'a GroupState,
     selector: &'a str,
@@ -195,6 +213,8 @@ struct ScanCtx<'a> {
     limit: usize,
     cap: usize,
     led: Option<&'a BTreeSet<SegmentId>>,
+    cursor: &'a str,
+    fast: bool,
 }
 
 #[derive(Default)]
@@ -203,12 +223,15 @@ struct ScanOut {
     skips: usize,
     found: Vec<Candidate>,
     left: Vec<String>,
+    deferred: Option<(Address, u32)>,
 }
 
 pub enum Body<'a> {
     Read(Box<dyn Document + 'a>),
+    Matched(bool),
     Gone,
     Failed,
+    Deferred,
 }
 pub type ReadBody<'a> = &'a mut dyn FnMut(Address, u32) -> Body<'a>;
 
@@ -232,8 +255,49 @@ impl Core {
         filter: Option<&Filter>,
         read: ReadBody<'_>,
     ) -> (TakeOutcome, Vec<Action>) {
+        self.take_filtered_deferred(req, now, filter, read)
+            .unwrap_or_else(|_| panic!("take_filtered cannot defer a body"))
+    }
+
+    pub fn take_filtered_deferred(
+        &mut self,
+        req: &TakeRequest<'_>,
+        now: u64,
+        filter: Option<&Filter>,
+        mut read: ReadBody<'_>,
+    ) -> Result<(TakeOutcome, Vec<Action>), (Address, u32)> {
+        let out = {
+            let limit = req.limit.max(1);
+            let fresh = (self.generation(req.group).is_none())
+                .then(|| (GroupState::default(), GroupMem::default()));
+            let (g, mem) = match &fresh {
+                Some((g, mem)) => (g, Some(mem)),
+                None => (
+                    self.state
+                        .groups
+                        .get(req.group)
+                        .expect("a generation has a group"),
+                    self.mem.get(req.group),
+                ),
+            };
+            match self.prepare_scan_view(
+                GroupView { g, mem },
+                req.selector,
+                now,
+                filter,
+                limit,
+                4 * limit,
+            ) {
+                Some(ctx) => self.scan_with(&ctx, &mut read),
+                None => ScanOut::default(),
+            }
+        };
+        if let Some(pair) = out.deferred {
+            return Err(pair);
+        }
         let generation = self.ensure_group(req.group, now);
-        let (found, left) = self.scan(req, now, filter, read);
+        let found = out.found;
+        let left = out.left;
         let pressure = self.pressure;
         let mem = self.mem.entry(req.group.to_owned()).or_default();
         let group = self.state.groups.get(req.group);
@@ -304,7 +368,7 @@ impl Core {
         }
         if messages.is_empty() {
             let register = req.wait.then(|| self.register(req.group, req.selector));
-            return (TakeOutcome::NoWork { register }, actions);
+            return Ok((TakeOutcome::NoWork { register }, actions));
         }
         let until = now + req.lease_ms;
         let replaced = self.leases.insert(
@@ -320,28 +384,69 @@ impl Core {
             },
         );
         assert!(replaced.is_none(), "receipt {} already in use", req.receipt);
-        (TakeOutcome::Leased { until, messages }, actions)
+        Ok((TakeOutcome::Leased { until, messages }, actions))
     }
 
-    fn scan(
+    pub fn take_reads(
         &self,
-        req: &TakeRequest<'_>,
+        group: &str,
+        selector: &str,
+        limit: usize,
         now: u64,
-        filter: Option<&Filter>,
-        mut read: ReadBody<'_>,
-    ) -> (Vec<Candidate>, Vec<String>) {
-        let mut out = ScanOut::default();
-        let Some(g) = self.state.groups.get(req.group) else {
-            return (out.found, out.left);
+    ) -> Vec<(Address, u32)> {
+        let limit = limit.max(1);
+        let cap = 5 * limit + 1;
+        let Some(ctx) = self.prepare_scan(group, selector, now, None, limit, cap) else {
+            return Vec::new();
         };
-        let mem = self.mem.get(req.group);
+        let mut reads = Vec::new();
+        let mut visit = |stream: &str, starts: &mut dyn Iterator<Item = Address>| -> bool {
+            self.walk_stream(&ctx, stream, starts, |at, _, eligible| {
+                if let Eligibility::Ready(attempt) = eligible {
+                    reads.push((at, attempt));
+                    if reads.len() == ctx.cap {
+                        return Flow::StopAll;
+                    }
+                }
+                Flow::Continue
+            })
+        };
+        self.walk_streams(&ctx, &mut visit);
+        reads
+    }
+
+    fn prepare_scan<'a>(
+        &'a self,
+        group: &str,
+        selector: &'a str,
+        now: u64,
+        filter: Option<&'a Filter>,
+        limit: usize,
+        cap: usize,
+    ) -> Option<ScanCtx<'a>> {
+        let g = self.state.groups.get(group)?;
+        let view = GroupView {
+            g,
+            mem: self.mem.get(group),
+        };
+        self.prepare_scan_view(view, selector, now, filter, limit, cap)
+    }
+
+    fn prepare_scan_view<'a>(
+        &'a self,
+        view: GroupView<'a>,
+        selector: &'a str,
+        now: u64,
+        filter: Option<&'a Filter>,
+        limit: usize,
+        cap: usize,
+    ) -> Option<ScanCtx<'a>> {
+        let GroupView { g, mem } = view;
         if mem.is_some_and(|m| m.forgetting) {
-            return (out.found, out.left);
+            return None;
         }
         let holds = mem.map(|m| &m.holds);
         let cursor = mem.map_or("", |m| m.cursor.as_str());
-        let limit = req.limit.max(1);
-        let cap = 4 * limit;
         let led = self.led.as_ref();
         let all_led = led.is_none_or(|led| self.state.segments.is_subset(led));
         let partial_led = if all_led {
@@ -351,9 +456,9 @@ impl Core {
             let led_segments = self.state.segments.intersection(led).count();
             (led_segments * 2 >= self.state.segments.len()).then_some(led)
         };
-        let ctx = ScanCtx {
+        Some(ScanCtx {
             g,
-            selector: req.selector,
+            selector,
             now,
             filter,
             mem,
@@ -361,24 +466,34 @@ impl Core {
             limit,
             cap,
             led: partial_led,
-        };
-        if all_led || partial_led.is_some() {
+            cursor,
+            fast: all_led || partial_led.is_some(),
+        })
+    }
+
+    fn walk_streams(
+        &self,
+        ctx: &ScanCtx<'_>,
+        visit: &mut dyn FnMut(&str, &mut dyn Iterator<Item = Address>) -> bool,
+    ) {
+        if ctx.fast {
             let streams = self
                 .state
                 .streams
-                .range::<str, _>((Bound::Excluded(cursor), Bound::Unbounded))
+                .range::<str, _>((Bound::Excluded(ctx.cursor), Bound::Unbounded))
                 .chain(
                     self.state
                         .streams
-                        .range::<str, _>((Bound::Unbounded, Bound::Included(cursor))),
+                        .range::<str, _>((Bound::Unbounded, Bound::Included(ctx.cursor))),
                 );
             for (stream, starts) in streams {
-                if !self.scan_stream(&ctx, stream, starts.values().copied(), &mut read, &mut out) {
+                let mut iter = starts.values().copied();
+                if !visit(stream, &mut iter) {
                     break;
                 }
             }
         } else {
-            let led = led.expect("checked above");
+            let led = self.led.as_ref().expect("checked above");
             let mut by_stream: BTreeMap<&str, Vec<(MessageId, Address)>> = BTreeMap::new();
             for segment in led {
                 let first = Address {
@@ -409,30 +524,86 @@ impl Core {
                 starts.sort_by_key(|(first_id, _)| *first_id);
             }
             let streams = by_stream
-                .range::<str, _>((Bound::Excluded(cursor), Bound::Unbounded))
-                .chain(by_stream.range::<str, _>((Bound::Unbounded, Bound::Included(cursor))));
+                .range::<str, _>((Bound::Excluded(ctx.cursor), Bound::Unbounded))
+                .chain(by_stream.range::<str, _>((Bound::Unbounded, Bound::Included(ctx.cursor))));
             for (stream, starts) in streams {
-                if !self.scan_stream(
-                    &ctx,
-                    stream,
-                    starts.iter().map(|(_, start)| *start),
-                    &mut read,
-                    &mut out,
-                ) {
+                let mut iter = starts.iter().map(|(_, start)| *start);
+                if !visit(stream, &mut iter) {
                     break;
                 }
             }
         }
-        (out.found, out.left)
+    }
+
+    fn scan_with<'a>(&self, ctx: &ScanCtx<'_>, read: &mut ReadBody<'a>) -> ScanOut {
+        let mut out = ScanOut::default();
+        let mut visit = |stream: &str, starts: &mut dyn Iterator<Item = Address>| -> bool {
+            self.scan_stream(ctx, stream, starts, read, &mut out)
+        };
+        self.walk_streams(ctx, &mut visit);
+        out
     }
 
     fn scan_stream<'a>(
         &self,
         ctx: &ScanCtx<'_>,
         stream: &str,
-        starts: impl Iterator<Item = Address>,
+        starts: &mut dyn Iterator<Item = Address>,
         read: &mut ReadBody<'a>,
         out: &mut ScanOut,
+    ) -> bool {
+        self.walk_stream(ctx, stream, starts, |at, id, eligible| match eligible {
+            Eligibility::Hidden => Flow::Continue,
+            Eligibility::Dead(reason) => {
+                out.found
+                    .push((at, id, stream.to_owned(), Found::Dead(reason)));
+                Flow::Continue
+            }
+            Eligibility::Wait(due) => {
+                out.found
+                    .push((at, id, stream.to_owned(), Found::Wait(due)));
+                Flow::Continue
+            }
+            Eligibility::Ready(attempt) => {
+                let matched = match ctx.filter {
+                    Some(f) => match (*read)(at, attempt) {
+                        Body::Deferred => {
+                            out.deferred = Some((at, attempt));
+                            return Flow::StopAll;
+                        }
+                        Body::Failed => true,
+                        Body::Read(document) => f.matches(document.as_ref()),
+                        Body::Matched(matched) => matched,
+                        Body::Gone => false,
+                    },
+                    None => true,
+                };
+                if !matched {
+                    out.skips += 1;
+                    out.found.push((at, id, stream.to_owned(), Found::Skip));
+                    if out.skips == ctx.cap {
+                        out.left.push(stream.to_owned());
+                        return Flow::StopAll;
+                    }
+                    return Flow::Continue;
+                }
+                if out.free == ctx.limit {
+                    out.left.push(stream.to_owned());
+                    return Flow::StopStream;
+                }
+                out.free += 1;
+                out.found.push((at, id, stream.to_owned(), Found::Free));
+                Flow::Continue
+            }
+        })
+    }
+
+    fn walk_stream(
+        &self,
+        ctx: &ScanCtx<'_>,
+        stream: &str,
+        starts: &mut dyn Iterator<Item = Address>,
+        mut on_message: impl FnMut(Address, MessageId, Eligibility) -> Flow,
     ) -> bool {
         let mark = if names::matches(ctx.selector, stream) {
             None
@@ -472,62 +643,53 @@ impl Core {
                     segment: start.segment,
                     position: start.position + n,
                 };
-                if tombstone.is_some_and(|t| id <= t)
-                    || (mark.is_none() && ctx.g.before_from(id))
-                    || mark.is_some_and(|m| id > m)
-                    || ctx.g.is_acked(at)
-                    || ctx.holds.is_some_and(|h| h.contains_key(&at))
-                {
-                    continue;
+                let eligible = self.eligibility(ctx, id, at, tombstone, mark);
+                match on_message(at, id, eligible) {
+                    Flow::Continue => {}
+                    Flow::StopStream => return true,
+                    Flow::StopAll => return false,
                 }
-                let failure = ctx.g.failures.get(&at);
-                let timing = self.state.timing.get(&at).copied().unwrap_or_default();
-                let due = failure
-                    .map_or(0, |f| f.not_before)
-                    .max(timing.delay_until.unwrap_or(0));
-                let kind = if failure.is_some_and(|f| f.count >= MAX_FAILURES) {
-                    Found::Dead(Reason::Attempts)
-                } else if timing.expire_at.is_some_and(|e| e <= ctx.now) {
-                    Found::Dead(Reason::Expired)
-                } else if due > ctx.now {
-                    Found::Wait(due)
-                } else {
-                    let matched = match ctx.filter {
-                        Some(f) => {
-                            let attempt = ctx
-                                .mem
-                                .and_then(|m| m.delivered.get(&at))
-                                .map_or(0, |d| d.count)
-                                .max(failure.map_or(0, |f| f.count))
-                                + 1;
-                            match (*read)(at, attempt) {
-                                Body::Failed => true,
-                                Body::Read(document) => f.matches(document.as_ref()),
-                                Body::Gone => false,
-                            }
-                        }
-                        None => true,
-                    };
-                    if !matched {
-                        out.skips += 1;
-                        out.found.push((at, id, stream.to_owned(), Found::Skip));
-                        if out.skips == ctx.cap {
-                            out.left.push(stream.to_owned());
-                            return false;
-                        }
-                        continue;
-                    }
-                    if out.free == ctx.limit {
-                        out.left.push(stream.to_owned());
-                        return true;
-                    }
-                    out.free += 1;
-                    Found::Free
-                };
-                out.found.push((at, id, stream.to_owned(), kind));
             }
         }
         true
+    }
+
+    fn eligibility(
+        &self,
+        ctx: &ScanCtx<'_>,
+        id: MessageId,
+        at: Address,
+        tombstone: Option<MessageId>,
+        mark: Option<MessageId>,
+    ) -> Eligibility {
+        if tombstone.is_some_and(|t| id <= t)
+            || (mark.is_none() && ctx.g.before_from(id))
+            || mark.is_some_and(|m| id > m)
+            || ctx.g.is_acked(at)
+            || ctx.holds.is_some_and(|h| h.contains_key(&at))
+        {
+            return Eligibility::Hidden;
+        }
+        let failure = ctx.g.failures.get(&at);
+        let timing = self.state.timing.get(&at).copied().unwrap_or_default();
+        let due = failure
+            .map_or(0, |f| f.not_before)
+            .max(timing.delay_until.unwrap_or(0));
+        if failure.is_some_and(|f| f.count >= MAX_FAILURES) {
+            Eligibility::Dead(Reason::Attempts)
+        } else if timing.expire_at.is_some_and(|e| e <= ctx.now) {
+            Eligibility::Dead(Reason::Expired)
+        } else if due > ctx.now {
+            Eligibility::Wait(due)
+        } else {
+            let attempt = ctx
+                .mem
+                .and_then(|m| m.delivered.get(&at))
+                .map_or(0, |d| d.count)
+                .max(failure.map_or(0, |f| f.count))
+                + 1;
+            Eligibility::Ready(attempt)
+        }
     }
 
     fn ensure_group(&mut self, group: &str, now: u64) -> Generation {
@@ -2690,5 +2852,189 @@ mod tests {
         assert_eq!(ids(&second), [id(5, 0)]);
         assert_eq!(second[0].stream, "b");
         assert_eq!(second[0].address, addr(1, 1));
+    }
+
+    #[test]
+    fn take_reads_skips_acked_held_tombstoned_due_and_dead_entries() {
+        let mut core = Core::new(INC);
+        assert!(core.take_reads("missing", "*", 10, 1).is_empty());
+        let _ = take(&mut core, "g", "none", 1, 99, 1);
+        publish(&mut core, "acked", addr(1, 0), 1, 1);
+        publish(&mut core, "held", addr(2, 0), 2, 1);
+        publish(&mut core, "tomb", addr(3, 0), 3, 1);
+        publish_timed(
+            &mut core,
+            "due",
+            addr(4, 0),
+            4,
+            1,
+            Timing {
+                delay_until: Some(100),
+                expire_at: None,
+            },
+        );
+        publish(&mut core, "dead", addr(5, 0), 5, 1);
+        publish(&mut core, "ready", addr(6, 0), 6, 2);
+        assert_eq!(ids(&take(&mut core, "g", "acked", 1, 1, 10)), [id(1, 0)]);
+        ack_all(&mut core, 1, 11);
+        assert_eq!(ids(&take(&mut core, "g", "held", 1, 2, 12)), [id(2, 0)]);
+        core.apply(
+            Record::Tombstone {
+                stream: "tomb".to_owned(),
+                up_to: id(3, 0),
+            },
+            13,
+        );
+        core.apply(
+            Record::Failure {
+                group: "g".to_owned(),
+                generation: core.generation("g").unwrap(),
+                address: addr(5, 0),
+                stream: "dead".to_owned(),
+                count: MAX_FAILURES,
+                not_before: 0,
+                error: None,
+            },
+            14,
+        );
+        core.mem.get_mut("g").unwrap().holds.remove(&addr(5, 0));
+        assert_eq!(
+            core.take_reads("g", "*", 10, 50),
+            [(addr(6, 0), 1), (addr(6, 1), 1)]
+        );
+        core.mem.get_mut("g").unwrap().forgetting = true;
+        assert!(core.take_reads("g", "*", 10, 50).is_empty());
+    }
+
+    #[test]
+    fn a_filtered_scan_callback_sees_the_same_pairs_and_attempts_as_take_reads() {
+        let mut core = Core::new(INC);
+        let _ = take(&mut core, "g", "none", 1, 99, 1);
+        publish(&mut core, "a", addr(1, 0), 1, 3);
+        publish(&mut core, "b", addr(2, 0), 2, 2);
+        for receipt in 1..=2u128 {
+            let handed = take(&mut core, "g", "a", 1, receipt, 10);
+            assert_eq!(ids(&handed), [id(1, 0)]);
+            let nack = Settle {
+                nack: vec![Nack {
+                    id: handed[0].id,
+                    delay_ms: Some(0),
+                    error: None,
+                }],
+                ..Settle::default()
+            };
+            let actions = core.settle(Receipt(receipt), &nack, 10).unwrap();
+            sync(&mut core, actions, 10);
+        }
+        let now = 50;
+        let reads = core.take_reads("g", "*", 10, now);
+        assert_eq!(
+            reads,
+            [
+                (addr(2, 0), 1),
+                (addr(2, 1), 1),
+                (addr(1, 0), 3),
+                (addr(1, 1), 1),
+                (addr(1, 2), 1),
+            ]
+        );
+        let filter = Filter::parse("value.amount = 99").unwrap();
+        let mut calls = Vec::new();
+        let mut read = |at: Address, attempt: u32| {
+            calls.push((at, attempt));
+            let amount = if at == addr(2, 0) { 99 } else { 0 };
+            Body::Read(Box::new(object(&[(
+                "value",
+                object(&[("amount", Doc::Int(amount))]),
+            )])))
+        };
+        let (outcome, _) =
+            core.take_filtered(&request("g", "*", 10, 50), now, Some(&filter), &mut read);
+        assert!(matches!(outcome, TakeOutcome::Leased { .. }));
+        assert_eq!(calls, reads);
+    }
+
+    #[test]
+    fn take_reads_caps_a_small_limit_with_many_skips_and_covers_every_callback_call() {
+        let mut core = Core::new(INC);
+        let _ = take(&mut core, "g", "none", 1, 99, 1);
+        publish(&mut core, "s", addr(1, 0), 1, 10);
+        let reads = core.take_reads("g", "s", 1, 10);
+        assert_eq!(reads.len(), 6);
+        assert_eq!(
+            reads,
+            [
+                (addr(1, 0), 1),
+                (addr(1, 1), 1),
+                (addr(1, 2), 1),
+                (addr(1, 3), 1),
+                (addr(1, 4), 1),
+                (addr(1, 5), 1),
+            ]
+        );
+        let filter = Filter::parse("value.amount = 99").unwrap();
+        let mut calls = Vec::new();
+        let mut read = |at: Address, attempt: u32| {
+            calls.push((at, attempt));
+            Body::Read(Box::new(object(&[(
+                "value",
+                object(&[("amount", Doc::Int(0))]),
+            )])))
+        };
+        let (outcome, _) =
+            core.take_filtered(&request("g", "s", 1, 50), 10, Some(&filter), &mut read);
+        assert_eq!(outcome, TakeOutcome::NoWork { register: None });
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls.as_slice(), &reads[..calls.len()]);
+        assert!(calls.iter().all(|pair| reads.contains(pair)));
+    }
+
+    #[test]
+    fn a_deferred_body_returns_the_missing_pair_without_committing_and_a_retry_leases_once() {
+        let mut core = Core::new(INC);
+        publish(&mut core, "s", addr(1, 0), 1, 2);
+        let (_, actions) = core.take(&request("g", "none", 1, 99), 1);
+        sync(&mut core, actions, 1);
+        let filter = Filter::parse("value.amount = 42").unwrap();
+        let req = request("g", "s", 10, 1);
+        let mut calls = Vec::new();
+        let mut read = |at: Address, attempt: u32| {
+            calls.push((at, attempt));
+            if at == addr(1, 0) {
+                Body::Read(Box::new(object(&[(
+                    "value",
+                    object(&[("amount", Doc::Int(42))]),
+                )])))
+            } else {
+                Body::Deferred
+            }
+        };
+        let deferred = core.take_filtered_deferred(&req, 2, Some(&filter), &mut read);
+        assert_eq!(deferred, Err((addr(1, 1), 1)));
+        assert_eq!(calls, [(addr(1, 0), 1), (addr(1, 1), 1)]);
+        assert!(core.leases.is_empty(), "a deferred scan inserted a lease");
+        assert!(
+            core.mem.get("g").unwrap().holds.is_empty(),
+            "a deferred scan inserted a hold"
+        );
+        let mut calls = Vec::new();
+        let mut read = |at: Address, attempt: u32| {
+            calls.push((at, attempt));
+            let amount = if at == addr(1, 0) { 42 } else { 0 };
+            Body::Read(Box::new(object(&[(
+                "value",
+                object(&[("amount", Doc::Int(amount))]),
+            )])))
+        };
+        let (outcome, actions) = core
+            .take_filtered_deferred(&req, 2, Some(&filter), &mut read)
+            .expect("a retry after the missing body is cached");
+        assert_eq!(calls, [(addr(1, 0), 1), (addr(1, 1), 1)]);
+        assert_eq!(core.leases.len(), 1);
+        let TakeOutcome::Leased { messages, .. } = outcome else {
+            panic!("expected one matching message, got {outcome:?}");
+        };
+        assert_eq!(ids(&messages), [id(1, 0)]);
+        assert_eq!(acks_of(&actions), [addr(1, 1)]);
     }
 }

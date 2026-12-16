@@ -64,7 +64,10 @@ impl From<Error> for Fail {
         let text = error.to_string();
         match error {
             Error::BadName => Self::bad(text, NAMES),
-            Error::TooLong => Self::bad(text, "send shorter headers and a shorter Idempotency-Key"),
+            Error::TooLong => Self::bad(
+                text,
+                "send shorter headers, a shorter Idempotency-Key and shorter config strings: push URL, token, secret or where",
+            ),
             Error::Empty => Self::bad(text, "send at least one message"),
             Error::TooLarge => Self::new(
                 StatusCode::PAYLOAD_TOO_LARGE,

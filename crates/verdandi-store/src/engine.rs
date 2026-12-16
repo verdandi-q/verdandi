@@ -39,6 +39,7 @@ pub const BULK: &str = "/bulk";
 pub const DEAD_PER_PASS: usize = 16;
 const COPY_CHUNK: usize = 4 << 20;
 pub const PRESSURE_HOLD_MS: u64 = 10_000;
+pub const CONFIG_STRING_MAX: usize = 65535;
 
 const TICK: Duration = Duration::from_millis(100);
 const SCRATCH: &str = "duckdb-scratch";
@@ -50,6 +51,7 @@ const EMPTY_BODY: usize = 4;
 const EARLY_CAP: usize = 1024;
 const EARLY_MS: u64 = 10_000;
 const QUEUE_CAP: usize = 64 << 20;
+const TAKE_QUEUE_CAP: usize = 64;
 const FIELD_BYTES: u64 = 64 << 20;
 const WALKS: usize = 8;
 const WALK_TTL: Duration = Duration::from_secs(300);
@@ -119,7 +121,7 @@ pub enum Error {
     #[error("the stream name is not valid")]
     BadName,
     #[error(
-        "a header or an idempotency key is over 65,535 bytes, or a message has over 65,535 headers"
+        "a header, an idempotency key or a config string is over 65,535 bytes, or a message has over 65,535 headers"
     )]
     TooLong,
     #[error("the settle was refused: {0:?}")]
@@ -203,6 +205,7 @@ pub struct WalkCursor {
     pub walk: u64,
     pub slot: usize,
     pub at: Address,
+    pub id: MessageId,
 }
 
 pub struct Candidates {
@@ -826,6 +829,8 @@ struct Cursor {
     next_position: u32,
 }
 
+type WalkPoint = (usize, Address, MessageId);
+
 struct Walk {
     at: Instant,
     streams: Vec<Vec<WalkEntry>>,
@@ -846,30 +851,22 @@ impl Walk {
 
 fn slice(
     walk: &Walk,
-    resume: Option<(usize, Address)>,
+    resume: Option<WalkPoint>,
     batch: usize,
-) -> (Vec<Location>, BTreeSet<SegmentId>, Option<(usize, Address)>) {
+) -> (Vec<Location>, BTreeSet<SegmentId>, Option<WalkPoint>) {
     let mut runs = Vec::new();
     let mut uncovered = BTreeSet::new();
     let mut last = None;
     let mut stop = None;
     'outer: for (slot, entries) in walk.streams.iter().enumerate() {
-        if resume.is_some_and(|(done, _)| done > slot) {
+        if resume.is_some_and(|(done, _, _)| done > slot) {
             continue;
         }
-        let at = resume.filter(|(done, _)| *done == slot).map(|(_, at)| at);
-        let from_id = at.and_then(|at| {
-            entries
-                .iter()
-                .find(|entry| entry.start == at)
-                .map(|entry| entry.first_id)
-        });
+        let from_id = resume
+            .filter(|(done, _, _)| *done == slot)
+            .map(|(_, _, id)| id);
         for entry in entries {
-            let behind = match from_id {
-                Some(id) => entry.first_id <= id,
-                None => at.is_some_and(|at| entry.start <= at),
-            };
-            if behind {
+            if from_id.is_some_and(|id| entry.first_id <= id) {
                 continue;
             }
             match &entry.located {
@@ -879,10 +876,11 @@ fn slice(
                         break 'outer;
                     }
                     runs.push(location.clone());
-                    last = Some((slot, entry.start));
+                    last = Some((slot, entry.start, entry.first_id));
                 }
                 None => {
                     uncovered.insert(entry.start.segment);
+                    last = Some((slot, entry.start, entry.first_id));
                 }
             }
         }
@@ -1064,6 +1062,8 @@ pub struct Engine<F: Fs> {
     deleting: usize,
     compactor: Option<Compactor>,
     compacting: bool,
+    prefetch: Option<Prefetch>,
+    take_queue: VecDeque<PendingTake>,
     pass_due: bool,
     changes: u64,
     passed: u64,
@@ -1093,6 +1093,51 @@ pub struct Engine<F: Fs> {
 struct Replica {
     file: Arc<dyn FsFile>,
     end: u64,
+}
+
+type TakeCache = BTreeMap<(Address, u32), CacheEntry>;
+
+enum Prefetched {
+    Matched(bool),
+    Failed,
+}
+
+#[cfg(test)]
+impl Prefetched {
+    fn retained_bytes(&self) -> usize {
+        match self {
+            Prefetched::Matched(_) => 0,
+            Prefetched::Failed => 0,
+        }
+    }
+}
+
+struct CacheEntry {
+    start: Option<Address>,
+    body: Prefetched,
+}
+
+struct PendingTake {
+    take: Take,
+    reply: Reply<Taken>,
+    cache: TakeCache,
+    filter: Option<Filter>,
+}
+
+struct Prefetch {
+    pending: PendingTake,
+    task: Option<tokio::task::JoinHandle<TakeCache>>,
+}
+
+enum PrefetchedTake {
+    Missing((Address, u32)),
+    Done(Result<Taken, Error>),
+}
+
+struct TakeJob {
+    at: Address,
+    attempt: u32,
+    location: Option<Location>,
 }
 
 type ReplicaLanded = (std::io::Result<()>, Vec<u8>);
@@ -1318,6 +1363,19 @@ async fn land(slot: &mut Option<Flight>) -> (Flight, Result<Option<Written>, log
     }
 }
 
+async fn prefetch_done(
+    slot: &mut Option<Prefetch>,
+) -> (Prefetch, Result<TakeCache, tokio::task::JoinError>) {
+    let result = match slot.as_mut().and_then(|active| active.task.as_mut()) {
+        Some(task) => task.await,
+        None => std::future::pending().await,
+    };
+    match slot.take() {
+        Some(active) => (active, result),
+        None => std::future::pending().await,
+    }
+}
+
 pub struct JsonDoc(pub serde_json::Value);
 
 impl Document for JsonDoc {
@@ -1525,6 +1583,8 @@ impl<F: Fs + Clone> Engine<F> {
             deleting: 0,
             compactor: Some(compactor),
             compacting: false,
+            prefetch: None,
+            take_queue: VecDeque::new(),
             pass_due: false,
             changes: 0,
             passed: 0,
@@ -1768,14 +1828,16 @@ impl<F: Fs + Clone> Engine<F> {
                 || self.replica_flight.is_some()
                 || !self.replica_queue.is_empty()
                 || !self.queue.is_empty()
-                || !self.burying.is_empty())
+                || !self.burying.is_empty()
+                || self.prefetch.is_some()
+                || !self.take_queue.is_empty())
         {
             self.start_replica();
             self.bury();
             self.flush();
             self.pass();
             tokio::select! {
-                command = self.rx.recv(), if open && self.queued() < QUEUE_CAP && self.burying_bytes < QUEUE_CAP => match command {
+                command = self.rx.recv(), if open && self.queued() < QUEUE_CAP && self.burying_bytes < QUEUE_CAP && self.take_queue.len() < TAKE_QUEUE_CAP => match command {
                     Some(command) => {
                         self.tick();
                         self.command(command);
@@ -1786,6 +1848,7 @@ impl<F: Fs + Clone> Engine<F> {
                     }
                 },
                 (flight, result) = land(&mut self.flight) => self.landed(flight, result),
+                (active, result) = prefetch_done(&mut self.prefetch) => self.prefetched(active, result),
                 (flight, reply, landed) = replica_landed(&mut self.replica_flight) => {
                     let result = self.replicated(flight, landed);
                     reply.send(result).ok();
@@ -1819,14 +1882,27 @@ impl<F: Fs + Clone> Engine<F> {
                 reply.send(Ok(())).ok();
             }
             Command::Take { take, reply } => {
-                if let Err(Ok(Taken::Leased {
-                    receipt, messages, ..
-                })) = reply.send(self.take(take))
-                {
-                    let ids: Vec<MessageId> = messages.iter().map(|d| d.handed.id).collect();
-                    let actions = self.core.release(receipt, &ids);
-                    self.act(actions, None);
-                    self.leased.remove(&receipt);
+                if self.take_filter(&take.group).is_none() {
+                    let result = self.take(take);
+                    self.reply_take(reply, result);
+                } else if self.prefetch.is_none() {
+                    self.prefetch = Some(Prefetch {
+                        pending: PendingTake {
+                            take,
+                            reply,
+                            cache: BTreeMap::new(),
+                            filter: None,
+                        },
+                        task: None,
+                    });
+                    self.advance_prefetch();
+                } else {
+                    self.take_queue.push_back(PendingTake {
+                        take,
+                        reply,
+                        cache: BTreeMap::new(),
+                        filter: None,
+                    });
                 }
             }
             Command::Config {
@@ -1835,6 +1911,20 @@ impl<F: Fs + Clone> Engine<F> {
                 push,
                 reply,
             } => {
+                let too_long = filter.as_ref().is_some_and(|s| s.len() > CONFIG_STRING_MAX)
+                    || push.as_ref().is_some_and(|p| {
+                        p.url.len() > CONFIG_STRING_MAX
+                            || p.token
+                                .as_ref()
+                                .is_some_and(|t| t.len() > CONFIG_STRING_MAX)
+                            || p.secret
+                                .as_ref()
+                                .is_some_and(|s| s.len() > CONFIG_STRING_MAX)
+                    });
+                if too_long {
+                    reply.send(Err(Error::TooLong)).ok();
+                    return;
+                }
                 let stored = Config {
                     filter: filter.clone(),
                     push: push.clone(),
@@ -2585,6 +2675,183 @@ impl<F: Fs + Clone> Engine<F> {
         self.release_ticket(ticket, Ok(()));
     }
 
+    fn take_filter(&self, group: &str) -> Option<Filter> {
+        self.core
+            .config(group)
+            .and_then(|c| c.filter.as_deref())
+            .and_then(|text| Filter::parse(text).ok())
+    }
+
+    fn reply_take(&mut self, reply: Reply<Taken>, result: Result<Taken, Error>) {
+        if let Err(Ok(Taken::Leased {
+            receipt, messages, ..
+        })) = reply.send(result)
+        {
+            let ids: Vec<MessageId> = messages.iter().map(|d| d.handed.id).collect();
+            let actions = self.core.release(receipt, &ids);
+            self.act(actions, None);
+            self.leased.remove(&receipt);
+        }
+    }
+
+    fn prefetched(
+        &mut self,
+        mut active: Prefetch,
+        result: Result<TakeCache, tokio::task::JoinError>,
+    ) {
+        match result {
+            Ok(entries) => {
+                active.task = None;
+                active.pending.cache.extend(entries);
+                self.prefetch = Some(active);
+                self.advance_prefetch();
+            }
+            Err(_) => {
+                if let Some(task) = active.task.take() {
+                    task.abort();
+                }
+                self.reply_take(active.pending.reply, Err(Error::Stopped));
+                self.advance_prefetch();
+            }
+        }
+    }
+
+    fn advance_prefetch(&mut self) {
+        loop {
+            let Some(mut active) = self.prefetch.take() else {
+                let Some(pending) = self.take_queue.pop_front() else {
+                    return;
+                };
+                self.prefetch = Some(Prefetch {
+                    pending,
+                    task: None,
+                });
+                continue;
+            };
+            if active.task.is_some() {
+                self.prefetch = Some(active);
+                return;
+            }
+            let take = active.pending.take.clone();
+            let filter = self.take_filter(&take.group);
+            let now = self.clock.now_ms();
+            if active.pending.filter != filter {
+                active.pending.cache.clear();
+                active.pending.filter = filter.clone();
+            }
+            active.pending.cache.retain(|(at, _), entry| {
+                self.index.locate(*at).map(|location| location.start) == entry.start
+            });
+            let needed = if filter.is_some() {
+                self.core
+                    .take_reads(&take.group, &take.selector, take.limit, now)
+            } else {
+                Vec::new()
+            };
+            let missing: Vec<(Address, u32)> = needed
+                .into_iter()
+                .filter(|pair| !active.pending.cache.contains_key(pair))
+                .collect();
+            let missing = if missing.is_empty() {
+                match self.take_prefetched(&mut active.pending, filter.clone(), now) {
+                    PrefetchedTake::Done(result) => {
+                        let PendingTake { reply, .. } = active.pending;
+                        self.reply_take(reply, result);
+                        continue;
+                    }
+                    PrefetchedTake::Missing(pair) => vec![pair],
+                }
+            } else {
+                missing
+            };
+            let jobs: Vec<TakeJob> = missing
+                .into_iter()
+                .map(|(at, attempt)| TakeJob {
+                    at,
+                    attempt,
+                    location: self.index.locate(at),
+                })
+                .collect();
+            let prefetch_filter = filter.clone();
+            active.task = Some(tokio::task::spawn_blocking(move || {
+                prefetch_reads(jobs, prefetch_filter)
+            }));
+            self.prefetch = Some(active);
+            return;
+        }
+    }
+
+    fn take_prefetched(
+        &mut self,
+        pending: &mut PendingTake,
+        filter: Option<Filter>,
+        now: u64,
+    ) -> PrefetchedTake {
+        let receipt = match random(self.random.as_mut()) {
+            Ok(bytes) => Receipt::new(self.node, u64::from_le_bytes(bytes)),
+            Err(e) => return PrefetchedTake::Done(Err(e)),
+        };
+        let take = pending.take.clone();
+        let request = TakeRequest {
+            group: &take.group,
+            selector: &take.selector,
+            limit: take.limit,
+            lease_ms: take.lease_ms,
+            receipt,
+            wait: take.wait,
+        };
+        let cache = &pending.cache;
+        let mut read = |at: Address, attempt: u32| match cache.get(&(at, attempt)) {
+            Some(entry) => match &entry.body {
+                Prefetched::Matched(matched) => Body::Matched(*matched),
+                Prefetched::Failed => Body::Failed,
+            },
+            None => Body::Deferred,
+        };
+        let (outcome, actions) =
+            match self
+                .core
+                .take_filtered_deferred(&request, now, filter.as_ref(), &mut read)
+            {
+                Ok(done) => done,
+                Err(pair) => return PrefetchedTake::Missing(pair),
+            };
+        self.act(actions, None);
+        PrefetchedTake::Done(Ok(match outcome {
+            TakeOutcome::Leased { until, messages } => {
+                self.leased.insert(
+                    receipt,
+                    (
+                        until,
+                        messages
+                            .iter()
+                            .map(|h| (h.id, (h.address, h.stream.clone())))
+                            .collect(),
+                    ),
+                );
+                Taken::Leased {
+                    receipt,
+                    until,
+                    messages: messages
+                        .into_iter()
+                        .map(|handed| Delivery {
+                            location: self.index.locate(handed.address),
+                            handed,
+                        })
+                        .collect(),
+                }
+            }
+            TakeOutcome::NoWork {
+                register: Some(waiter),
+            } => {
+                let (tx, woken) = oneshot::channel();
+                self.waiters.insert(waiter, (take.group, tx));
+                Taken::Waiting { waiter, woken }
+            }
+            TakeOutcome::NoWork { register: None } => Taken::Empty,
+        }))
+    }
+
     fn take(&mut self, take: Take) -> Result<Taken, Error> {
         let receipt = Receipt::new(self.node, u64::from_le_bytes(random(self.random.as_mut())?));
         let request = TakeRequest {
@@ -2671,7 +2938,7 @@ impl<F: Fs + Clone> Engine<F> {
         let now = Instant::now();
         self.walks
             .retain(|(_, walk)| now.duration_since(walk.at) < WALK_TTL);
-        let resume = cursor.map(|c| (c.slot, c.at));
+        let resume = cursor.map(|c| (c.slot, c.at, c.id));
         let live = cursor.is_some_and(|c| c.walk == 0);
         let found = cursor
             .filter(|c| c.walk != 0)
@@ -2682,7 +2949,13 @@ impl<F: Fs + Clone> Engine<F> {
                 (walk, Some(id), true)
             }
             None => {
-                let walk = self.build_walk(&streams, since_ms, until_ms, filter.as_ref(), resume);
+                let walk = self.build_walk(
+                    &streams,
+                    since_ms,
+                    until_ms,
+                    filter.as_ref(),
+                    cursor.map(|c| (c.slot, c.id)),
+                );
                 let store = !live && walk.entries() <= WALK_ENTRIES;
                 (walk, None, store)
             }
@@ -2693,7 +2966,7 @@ impl<F: Fs + Clone> Engine<F> {
         };
         let tombstones = walk.tombstones.clone();
         let next = match stop {
-            Some((slot, at)) => {
+            Some((slot, at, first_id)) => {
                 let id = match (id, store) {
                     (Some(id), _) => Some(id),
                     (None, true) => {
@@ -2707,6 +2980,7 @@ impl<F: Fs + Clone> Engine<F> {
                     walk: id.unwrap_or(0),
                     slot,
                     at,
+                    id: first_id,
                 })
             }
             None => None,
@@ -2725,7 +2999,7 @@ impl<F: Fs + Clone> Engine<F> {
         since_ms: u64,
         until_ms: u64,
         filter: Option<&Filter>,
-        resume: Option<(usize, Address)>,
+        resume: Option<(usize, MessageId)>,
     ) -> Walk {
         let state = self.core.state();
         let mut tombstones = BTreeMap::new();
@@ -2740,19 +3014,12 @@ impl<F: Fs + Clone> Engine<F> {
                 walk.push(Vec::new());
                 continue;
             }
-            let at = resume.filter(|(done, _)| *done == slot).map(|(_, at)| at);
-            let from_id = at
-                .and_then(|at| state.chunks.get(&at))
-                .map(|chunk| chunk.first_id);
+            let from_id = resume.filter(|(done, _)| *done == slot).map(|(_, id)| id);
             let tombstone = state.tombstone(stream);
             let mut entries = Vec::new();
             if let Some(starts) = state.streams.get(stream) {
                 for (first_id, start) in starts {
-                    let behind = match from_id {
-                        Some(id) => *first_id <= id,
-                        None => at.is_some_and(|at| *start <= at),
-                    };
-                    if behind {
+                    if from_id.is_some_and(|id| *first_id <= id) {
                         continue;
                     }
                     let Some(chunk) = state.chunks.get(start) else {
@@ -3674,6 +3941,15 @@ impl<F: Fs + Clone> Engine<F> {
         for (_, ticket) in std::mem::take(&mut self.tickets) {
             (ticket.done)(Err(Error::Stopped), 0);
         }
+        if let Some(mut active) = self.prefetch.take() {
+            if let Some(task) = active.task.take() {
+                task.abort();
+            }
+            active.pending.reply.send(Err(Error::Stopped)).ok();
+        }
+        for pending in std::mem::take(&mut self.take_queue) {
+            pending.reply.send(Err(Error::Stopped)).ok();
+        }
     }
 
     fn wrote(&mut self, segment: SegmentId, end: u64, body: u64, commit_ms: u64, controls: bool) {
@@ -4483,6 +4759,78 @@ impl<F: Fs + Clone> Engine<F> {
     }
 }
 
+fn prefetch_reads(jobs: Vec<TakeJob>, filter: Option<Filter>) -> TakeCache {
+    let mut cache = TakeCache::new();
+    let mut runs: BTreeMap<Address, (Location, Vec<(Address, u32)>)> = BTreeMap::new();
+    for job in jobs {
+        match job.location {
+            Some(location) => {
+                let start = location.start;
+                runs.entry(start)
+                    .or_insert_with(|| (location, Vec::new()))
+                    .1
+                    .push((job.at, job.attempt));
+            }
+            None => {
+                cache.insert(
+                    (job.at, job.attempt),
+                    CacheEntry {
+                        start: None,
+                        body: Prefetched::Failed,
+                    },
+                );
+            }
+        }
+    }
+    for (start, (location, pairs)) in runs {
+        match index::read(&location) {
+            Ok(messages) => {
+                for (at, attempt) in pairs {
+                    let offset = (at.position - location.start.position) as usize;
+                    let entry = match messages.get(offset).filter(|m| m.position == at.position) {
+                        Some(message) => {
+                            let matched = match &filter {
+                                Some(f) => {
+                                    let doc = message_document(
+                                        message.id,
+                                        &location.run.stream,
+                                        attempt,
+                                        &message.headers,
+                                        &message.value,
+                                    );
+                                    f.matches(&JsonDoc(doc))
+                                }
+                                None => true,
+                            };
+                            CacheEntry {
+                                start: Some(start),
+                                body: Prefetched::Matched(matched),
+                            }
+                        }
+                        None => CacheEntry {
+                            start: Some(start),
+                            body: Prefetched::Failed,
+                        },
+                    };
+                    cache.insert((at, attempt), entry);
+                }
+            }
+            Err(_) => {
+                for (at, attempt) in pairs {
+                    cache.insert(
+                        (at, attempt),
+                        CacheEntry {
+                            start: Some(start),
+                            body: Prefetched::Failed,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    cache
+}
+
 fn read_at(index: &Index, at: Address, attempt: u32) -> Body<'static> {
     let Some(location) = index.locate(at) else {
         return Body::Failed;
@@ -4616,7 +4964,8 @@ fn encode_at(
 mod tests {
     use super::*;
     use crate::fs::{RealFile, RealFs};
-    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Condvar, Mutex};
     use verdandi_core::bounds::Kind;
     use verdandi_query::writer::{LeafStats, Row, Stats, StreamStats, Written, write};
 
@@ -4806,16 +5155,66 @@ mod tests {
         dir: &Path,
         clock: &TestClock,
     ) -> (Handle, tokio::task::JoinHandle<Result<(), Error>>) {
+        boot_with(rt, RealFs, dir, clock)
+    }
+
+    fn boot_with<F: Fs + Clone>(
+        rt: &tokio::runtime::Runtime,
+        fs: F,
+        dir: &Path,
+        clock: &TestClock,
+    ) -> (Handle, tokio::task::JoinHandle<Result<(), Error>>) {
+        boot_with_random(rt, fs, dir, clock, Box::new(OsRandom))
+    }
+
+    fn boot_with_random<F: Fs + Clone>(
+        rt: &tokio::runtime::Runtime,
+        fs: F,
+        dir: &Path,
+        clock: &TestClock,
+        random: Box<dyn Random>,
+    ) -> (Handle, tokio::task::JoinHandle<Result<(), Error>>) {
         let (engine, handle) = rt
-            .block_on(Engine::open(
-                RealFs,
-                dir,
-                Arc::new(clock.clone()),
-                Box::new(OsRandom),
-            ))
+            .block_on(Engine::open(fs, dir, Arc::new(clock.clone()), random))
             .expect("open");
         let task = rt.spawn(engine.run());
         (handle, task)
+    }
+
+    struct AdvanceOnFill {
+        clock: TestClock,
+        armed: Arc<AtomicBool>,
+    }
+
+    impl AdvanceOnFill {
+        fn new(clock: TestClock) -> (AdvanceOnFill, Arc<AtomicBool>) {
+            let armed = Arc::new(AtomicBool::new(false));
+            (
+                AdvanceOnFill {
+                    clock,
+                    armed: Arc::clone(&armed),
+                },
+                armed,
+            )
+        }
+    }
+
+    impl Random for AdvanceOnFill {
+        fn fill(&mut self, bytes: &mut [u8]) -> Result<(), Error> {
+            OsRandom.fill(bytes)?;
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.clock.advance(1);
+            }
+            Ok(())
+        }
+    }
+
+    fn threaded() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime")
     }
 
     fn stop(
@@ -5118,6 +5517,103 @@ mod tests {
     }
 
     #[test]
+    fn a_config_over_the_record_limit_is_refused_and_writes_nothing() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let rt = runtime();
+        let (handle, task) = boot(&rt, tmp.path(), &TestClock::new(1_000));
+        rt.block_on(async {
+            publish(&handle, b"x").await;
+            let (receipt, handed) = leased(handle.take(take("g", "s", 1)).await);
+            handle
+                .release(receipt, ids(&handed))
+                .await
+                .expect("release");
+            let long = "a".repeat(CONFIG_STRING_MAX + 1);
+            let refused_token = handle
+                .configure(
+                    "g".to_owned(),
+                    None,
+                    Some(Push {
+                        url: "https://hooks.example/x".to_owned(),
+                        token: Some(long.clone()),
+                        secret: None,
+                    }),
+                )
+                .await;
+            assert_eq!(refused_token, Err(Error::TooLong));
+            assert_eq!(handle.config("g".to_owned()).await, Ok(None));
+            let refused_url = handle
+                .configure(
+                    "g".to_owned(),
+                    None,
+                    Some(Push {
+                        url: long.clone(),
+                        token: None,
+                        secret: None,
+                    }),
+                )
+                .await;
+            assert_eq!(refused_url, Err(Error::TooLong));
+            assert_eq!(handle.config("g".to_owned()).await, Ok(None));
+            let refused_filter = handle
+                .configure("g".to_owned(), Some(long.clone()), None)
+                .await;
+            assert_eq!(refused_filter, Err(Error::TooLong));
+            assert_eq!(handle.config("g".to_owned()).await, Ok(None));
+            let refused_secret = handle
+                .configure(
+                    "g".to_owned(),
+                    None,
+                    Some(Push {
+                        url: "https://hooks.example/x".to_owned(),
+                        token: None,
+                        secret: Some(long),
+                    }),
+                )
+                .await;
+            assert_eq!(refused_secret, Err(Error::TooLong));
+            assert_eq!(handle.config("g".to_owned()).await, Ok(None));
+            assert!(
+                handle
+                    .group_stats("g".to_owned())
+                    .await
+                    .expect("stats")
+                    .is_some()
+            );
+            let boundary = "b".repeat(CONFIG_STRING_MAX);
+            let stored = handle
+                .configure(
+                    "g".to_owned(),
+                    None,
+                    Some(Push {
+                        url: "https://hooks.example/x".to_owned(),
+                        token: None,
+                        secret: Some(boundary.clone()),
+                    }),
+                )
+                .await
+                .expect("configure boundary");
+            assert_eq!(
+                stored.push.as_ref().and_then(|p| p.secret.as_ref()),
+                Some(&boundary)
+            );
+            let read = handle
+                .config("g".to_owned())
+                .await
+                .expect("config")
+                .expect("stored config");
+            assert_eq!(
+                read.push.and_then(|p| p.secret),
+                Some(boundary),
+                "the boundary secret is readable back"
+            );
+        });
+        stop(&rt, handle, task).expect("clean stop");
+    }
+
+    #[test]
     fn config_reads_back_what_was_stored() {
         let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
         std::fs::create_dir_all(&scratch).expect("scratch dir");
@@ -5189,6 +5685,492 @@ mod tests {
             handle.settle(receipt, SettleBy::All).await.expect("settle");
             let (_, handed) = leased(handle.take(take("g", "s", 3)).await);
             assert!(handed.is_empty(), "the non-matching message was acked");
+        });
+        stop(&rt, handle, task).expect("clean stop");
+    }
+
+    #[test]
+    fn a_filtered_take_scans_at_the_same_clock_as_its_read_plan() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let rt = runtime();
+        let clock = TestClock::new(1_000);
+        let (random, arm) = AdvanceOnFill::new(clock.clone());
+        let (handle, task) = boot_with_random(&rt, RealFs, tmp.path(), &clock, Box::new(random));
+        rt.block_on(async {
+            let delayed = NewMessage {
+                stream: "s".to_owned(),
+                headers: Vec::new(),
+                value: br#"{"n":1}"#.to_vec(),
+                timing: Timing {
+                    delay_until: Some(1_001),
+                    expire_at: None,
+                },
+            };
+            handle.publish(vec![delayed], None).await.expect("publish");
+            let _ = leased(handle.take(take("g", "s", 1)).await);
+            handle
+                .configure("g".to_owned(), Some("value.n = 2".to_owned()), None)
+                .await
+                .expect("configure");
+            arm.store(true, Ordering::SeqCst);
+            match handle.take(take("g", "s", 1)).await {
+                Ok(Taken::Empty) => {}
+                Ok(Taken::Leased { messages, .. }) => {
+                    panic!(
+                        "a delayed non-matching message was leased: {}",
+                        messages.len()
+                    )
+                }
+                Ok(Taken::Waiting { .. }) => panic!("a take with wait=false registered a waiter"),
+                Err(e) => panic!("take failed: {e}"),
+            }
+            let stats = handle
+                .group_stats("g".to_owned())
+                .await
+                .expect("stats")
+                .expect("group");
+            assert_eq!((stats.pending, stats.in_flight), (1, 0));
+            let (_, due) = leased(handle.take(take("g", "s", 1)).await);
+            assert!(due.is_empty(), "a non-matching message was leased");
+        });
+        stop(&rt, handle, task).expect("clean stop");
+    }
+
+    #[test]
+    fn stopping_the_engine_while_a_prefetch_is_blocked_replies_stopped() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let rt = threaded();
+        let (fs, gate) = GatedFs::new();
+        let (handle, task) = boot_with(&rt, fs.clone(), tmp.path(), &TestClock::new(1_000));
+        rt.block_on(async {
+            let one = publish(&handle, br#"{"n":1}"#).await;
+            let two = publish(&handle, br#"{"n":2}"#).await;
+            let three = publish(&handle, br#"{"n":3}"#).await;
+            let (receipt, handed) = leased(handle.take(take("g", "s", 3)).await);
+            assert_eq!(ids(&handed), [one, two, three]);
+            handle
+                .release(receipt, ids(&handed))
+                .await
+                .expect("release");
+            handle
+                .configure("g".to_owned(), Some("value.n > 1".to_owned()), None)
+                .await
+                .expect("configure");
+            gate.arm();
+            let taker = handle.clone();
+            let pending = tokio::spawn(async move { taker.take(take("g", "s", 3)).await });
+            gate.wait_entered(Duration::from_secs(5));
+            fs.fail_writes();
+            let publisher = handle.clone();
+            let _writer = tokio::spawn(async move {
+                let _ = publisher
+                    .publish(
+                        vec![NewMessage {
+                            stream: "s".to_owned(),
+                            headers: Vec::new(),
+                            value: b"stop".to_vec(),
+                            timing: Timing::default(),
+                        }],
+                        None,
+                    )
+                    .await;
+            });
+            let result = tokio::time::timeout(Duration::from_secs(5), pending)
+                .await
+                .expect("the pending take did not stop")
+                .expect("take task");
+            assert!(
+                matches!(result, Err(Error::Stopped)),
+                "the pending take did not get Error::Stopped"
+            );
+            gate.release();
+        });
+        let outcome = rt.block_on(task).expect("engine task");
+        assert_eq!(outcome, Err(Error::Stopped));
+    }
+
+    #[test]
+    fn an_unexpected_cache_miss_does_not_commit_or_lease_before_the_retry() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let rt = runtime();
+        let (mut engine, _handle) = rt
+            .block_on(Engine::open(
+                RealFs,
+                tmp.path(),
+                Arc::new(TestClock::new(1_000)),
+                Box::new(OsRandom),
+            ))
+            .expect("open");
+        let segment = SegmentId {
+            incarnation: 1,
+            seq: 1,
+        };
+        let first = MessageId::new(1_000, 1, 0).expect("id");
+        let at = Address {
+            segment,
+            position: 0,
+        };
+        engine.core.apply(
+            Record::Messages {
+                stream: "s".to_owned(),
+                segment,
+                first_position: 0,
+                first_id: first,
+                count: 1,
+                timing: Vec::new(),
+            },
+            1_000,
+        );
+        engine.core.apply(
+            Record::Generation {
+                group: "g".to_owned(),
+                generation: Generation {
+                    counter: 1,
+                    incarnation: engine.incarnation,
+                },
+                from: Bound::Unbounded,
+                issued: false,
+            },
+            1_000,
+        );
+        engine.core.apply(
+            Record::Config {
+                group: "g".to_owned(),
+                counter: 1,
+                incarnation: engine.incarnation,
+                filter: Some("value.n = 2".to_owned()),
+                push: None,
+            },
+            1_000,
+        );
+        let (reply, _answer) = oneshot::channel();
+        let mut pending = PendingTake {
+            take: take("g", "s", 1),
+            reply,
+            cache: BTreeMap::new(),
+            filter: None,
+        };
+        let filter = engine.take_filter("g").expect("filter");
+        let step = engine.take_prefetched(&mut pending, Some(filter), 1_000);
+        assert!(
+            matches!(step, PrefetchedTake::Missing(pair) if pair == (at, 1)),
+            "an empty cache did not report the missing pair"
+        );
+        assert!(engine.leased.is_empty(), "a cache miss inserted a lease");
+        assert!(engine.queue.is_empty(), "a cache miss queued an action");
+        let reads = engine.core.take_reads("g", "s", 1, 1_000);
+        assert_eq!(reads, [(at, 1)]);
+        pending.cache.insert(
+            (at, 1),
+            CacheEntry {
+                start: Some(at),
+                body: Prefetched::Matched(false),
+            },
+        );
+        let filter = engine.take_filter("g").expect("filter");
+        let step = engine.take_prefetched(&mut pending, Some(filter), 1_000);
+        let PrefetchedTake::Done(result) = step else {
+            panic!("the cached body was still missing");
+        };
+        assert!(
+            matches!(result, Ok(Taken::Empty)),
+            "a non-matching cached body was leased"
+        );
+        assert!(engine.leased.is_empty(), "a non-matching body was leased");
+    }
+
+    #[test]
+    fn a_prefetch_cache_does_not_retain_message_documents() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let segment = SegmentId {
+            incarnation: 1,
+            seq: 1,
+        };
+        let id = MessageId::new(1_000, 1, 0).expect("id");
+        let value = serde_json::to_vec(&serde_json::json!({
+            "n": 2,
+            "pad": "x".repeat(2048),
+        }))
+        .expect("value");
+        let message = Message {
+            position: 0,
+            id,
+            timing: Timing::default(),
+            origin: None,
+            headers: Vec::new(),
+            value,
+        };
+        let (body, entries) = records::encode(&[("s", &[message][..])], &[]);
+        let header = BlockHeader {
+            segment,
+            offset: 0,
+            epoch: 0,
+            compaction_version: 0,
+            commit_ms: 1_000,
+        };
+        let bytes = encode_block(&header, &body);
+        let path = tmp.path().join(segment_file_name(segment));
+        let file = RealFs.create(&path).expect("create");
+        file.write_at(&bytes, 0).expect("write");
+        let file: Arc<dyn FsFile> = Arc::new(file);
+        let entry = &entries[0];
+        let mut index = Index::default();
+        index.add(segment, Arc::clone(&file));
+        index.insert(
+            Address {
+                segment,
+                position: 0,
+            },
+            Run {
+                stream: "s".to_owned(),
+                offset: BLOCK_HEADER_LEN as u64 + u64::from(entry.offset),
+                len: entry.len,
+                count: entry.count,
+                crc: entry.crc,
+                first_id: id,
+                last_id: id,
+            },
+        );
+        let at = Address {
+            segment,
+            position: 0,
+        };
+        let location = index.locate(at).expect("location");
+        let jobs = vec![TakeJob {
+            at,
+            attempt: 1,
+            location: Some(location),
+        }];
+        let cache = prefetch_reads(jobs, Some(Filter::parse("value.n = 2").expect("filter")));
+        let retained: usize = cache
+            .values()
+            .map(|entry| entry.body.retained_bytes())
+            .sum();
+        assert_eq!(
+            retained, 0,
+            "the prefetch cache retained {retained} document bytes"
+        );
+    }
+
+    #[test]
+    fn a_filtered_take_does_not_block_the_engine_actor_while_it_reads() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let rt = threaded();
+        let (fs, gate) = GatedFs::new();
+        let (handle, task) = boot_with(&rt, fs, tmp.path(), &TestClock::new(1_000));
+        rt.block_on(async {
+            let one = publish(&handle, br#"{"n":1}"#).await;
+            let two = publish(&handle, br#"{"n":2}"#).await;
+            let three = publish(&handle, br#"{"n":3}"#).await;
+            let (receipt, handed) = leased(handle.take(take("g", "s", 3)).await);
+            assert_eq!(ids(&handed), [one, two, three]);
+            handle
+                .release(receipt, ids(&handed))
+                .await
+                .expect("release");
+            handle
+                .configure("g".to_owned(), Some("value.n > 1".to_owned()), None)
+                .await
+                .expect("configure");
+            gate.arm();
+            let taker = handle.clone();
+            let pending = tokio::spawn(async move { taker.take(take("g", "s", 3)).await });
+            gate.wait_entered(Duration::from_secs(5));
+            let status = tokio::time::timeout(Duration::from_secs(2), handle.status()).await;
+            gate.release();
+            let taken = pending.await.expect("take task").expect("take");
+            assert!(
+                status.is_ok(),
+                "the status command waited for the prefetch read"
+            );
+            status.expect("status timeout").expect("status");
+            let (_receipt, handed) = leased(Ok(taken));
+            assert_eq!(
+                values(&handle, &handed).await,
+                [br#"{"n":2}"#.to_vec(), br#"{"n":3}"#.to_vec()]
+            );
+        });
+        stop(&rt, handle, task).expect("clean stop");
+    }
+
+    #[test]
+    fn a_filtered_take_reads_one_run_once() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let rt = runtime();
+        let fs = ReadCounterFs::new();
+        let (handle, task) = boot_with(&rt, fs.clone(), tmp.path(), &TestClock::new(1_000));
+        rt.block_on(async {
+            let body = |n: i32| NewMessage {
+                stream: "s".to_owned(),
+                headers: Vec::new(),
+                value: serde_json::to_vec(&serde_json::json!({"n": n})).expect("value"),
+                timing: Timing::default(),
+            };
+            let published = handle
+                .publish(vec![body(1), body(2), body(3)], None)
+                .await
+                .expect("publish");
+            let first = nth_id(published.first, 0).expect("first");
+            let second = nth_id(published.first, 1).expect("second");
+            let third = nth_id(published.first, 2).expect("third");
+            let (receipt, handed) = leased(handle.take(take("g", "s", 3)).await);
+            assert_eq!(ids(&handed), [first, second, third]);
+            handle
+                .release(receipt, ids(&handed))
+                .await
+                .expect("release");
+            handle
+                .configure("g".to_owned(), Some("value.n = 3".to_owned()), None)
+                .await
+                .expect("configure");
+            fs.enable();
+            let (receipt, handed) = leased(handle.take(take("g", "s", 3)).await);
+            assert_eq!(ids(&handed), [third], "only the last message matches");
+            assert_eq!(fs.reads(), 1, "the data run is read once");
+            assert_eq!(values(&handle, &handed).await, [br#"{"n":3}"#.to_vec()]);
+            handle.settle(receipt, SettleBy::All).await.expect("settle");
+            let (_, handed) = leased(handle.take(take("g", "s", 3)).await);
+            assert!(handed.is_empty(), "the non-matching messages were acked");
+        });
+        stop(&rt, handle, task).expect("clean stop");
+    }
+
+    #[test]
+    fn a_filtered_take_rescans_after_another_command_moves_the_candidates() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let rt = threaded();
+        let (fs, gate) = GatedFs::new();
+        let (handle, task) = boot_with(&rt, fs, tmp.path(), &TestClock::new(1_000));
+        rt.block_on(async {
+            let body = |n: i32| NewMessage {
+                stream: "s".to_owned(),
+                headers: Vec::new(),
+                value: serde_json::to_vec(&serde_json::json!({"n": n})).expect("value"),
+                timing: Timing::default(),
+            };
+            let published = handle
+                .publish(vec![body(1), body(2), body(3)], None)
+                .await
+                .expect("publish");
+            let first = nth_id(published.first, 0).expect("first");
+            let second = nth_id(published.first, 1).expect("second");
+            let third = nth_id(published.first, 2).expect("third");
+            let (receipt, handed) = leased(handle.take(take("g", "s", 3)).await);
+            assert_eq!(ids(&handed), [first, second, third]);
+            handle
+                .release(receipt, ids(&handed))
+                .await
+                .expect("release");
+            handle
+                .configure("g".to_owned(), Some("value.n = 2".to_owned()), None)
+                .await
+                .expect("configure");
+            gate.arm();
+            let taker = handle.clone();
+            let pending = tokio::spawn(async move { taker.take(take("g", "s", 3)).await });
+            gate.wait_entered(Duration::from_secs(5));
+            let moved = tokio::time::timeout(Duration::from_secs(2), async {
+                handle
+                    .configure("g".to_owned(), None, None)
+                    .await
+                    .expect("clear filter");
+                let (receipt, handed) = leased(handle.take(take("g", "s", 1)).await);
+                handle
+                    .configure("g".to_owned(), Some("value.n = 2".to_owned()), None)
+                    .await
+                    .expect("restore filter");
+                (receipt, handed)
+            })
+            .await;
+            gate.release();
+            let taken = pending.await.expect("take task").expect("take");
+            let (first_receipt, first_handed) = moved.expect("the actor did not serve the take");
+            assert_eq!(ids(&first_handed), [first]);
+            let (receipt, handed) = leased(Ok(taken));
+            assert_eq!(ids(&handed), [second]);
+            assert_eq!(values(&handle, &handed).await, [br#"{"n":2}"#.to_vec()]);
+            handle
+                .settle(first_receipt, SettleBy::All)
+                .await
+                .expect("settle first");
+            handle
+                .settle(receipt, SettleBy::All)
+                .await
+                .expect("settle second");
+            let stats = handle
+                .group_stats("g".to_owned())
+                .await
+                .expect("stats")
+                .expect("group");
+            assert_eq!((stats.pending, stats.in_flight, stats.dead), (0, 0, 0));
+            let (_, handed) = leased(handle.take(take("g", "s", 3)).await);
+            assert!(handed.is_empty());
+        });
+        stop(&rt, handle, task).expect("clean stop");
+    }
+
+    #[test]
+    fn a_filter_changed_during_a_prefetch_discards_the_cached_matches() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let rt = threaded();
+        let (fs, gate) = GatedFs::new();
+        let (handle, task) = boot_with(&rt, fs, tmp.path(), &TestClock::new(1_000));
+        rt.block_on(async {
+            let body = |n: i32| NewMessage {
+                stream: "s".to_owned(),
+                headers: Vec::new(),
+                value: serde_json::to_vec(&serde_json::json!({"n": n})).expect("value"),
+                timing: Timing::default(),
+            };
+            let published = handle
+                .publish(vec![body(1), body(2), body(3)], None)
+                .await
+                .expect("publish");
+            let first = nth_id(published.first, 0).expect("first");
+            let second = nth_id(published.first, 1).expect("second");
+            let third = nth_id(published.first, 2).expect("third");
+            let (receipt, handed) = leased(handle.take(take("g", "s", 3)).await);
+            assert_eq!(ids(&handed), [first, second, third]);
+            handle
+                .release(receipt, ids(&handed))
+                .await
+                .expect("release");
+            handle
+                .configure("g".to_owned(), Some("value.n = 2".to_owned()), None)
+                .await
+                .expect("configure");
+            gate.arm();
+            let taker = handle.clone();
+            let pending = tokio::spawn(async move { taker.take(take("g", "s", 3)).await });
+            gate.wait_entered(Duration::from_secs(5));
+            handle
+                .configure("g".to_owned(), Some("value.n = 3".to_owned()), None)
+                .await
+                .expect("reconfigure");
+            gate.release();
+            let taken = pending.await.expect("take task").expect("take");
+            let (receipt, handed) = leased(Ok(taken));
+            assert_eq!(ids(&handed), [third], "only the n = 3 message matches");
+            assert_eq!(values(&handle, &handed).await, [br#"{"n":3}"#.to_vec()]);
+            handle.settle(receipt, SettleBy::All).await.expect("settle");
+            let (_, handed) = leased(handle.take(take("g", "s", 3)).await);
+            assert!(handed.is_empty(), "the non-matching messages were acked");
         });
         stop(&rt, handle, task).expect("clean stop");
     }
@@ -6195,6 +7177,268 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct GateState {
+        armed: bool,
+        entered: usize,
+    }
+
+    struct ReadGate {
+        state: Mutex<GateState>,
+        cv: Condvar,
+    }
+
+    impl ReadGate {
+        fn new() -> Arc<ReadGate> {
+            Arc::new(ReadGate {
+                state: Mutex::new(GateState::default()),
+                cv: Condvar::new(),
+            })
+        }
+
+        fn arm(&self) {
+            let mut state = self.state.lock().expect("the gate lock");
+            state.armed = true;
+            state.entered = 0;
+        }
+
+        fn wait_entered(&self, timeout: Duration) {
+            let deadline = Instant::now() + timeout;
+            let mut state = self.state.lock().expect("the gate lock");
+            while state.entered == 0 {
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "the read did not enter the gate");
+                state = self.cv.wait_timeout(state, left).expect("the gate wait").0;
+            }
+        }
+
+        fn release(&self) {
+            let mut state = self.state.lock().expect("the gate lock");
+            state.armed = false;
+            self.cv.notify_all();
+        }
+
+        fn enter(&self) {
+            let mut state = self.state.lock().expect("the gate lock");
+            if state.armed {
+                state.entered += 1;
+                self.cv.notify_all();
+                while state.armed {
+                    state = self.cv.wait(state).expect("the gate wait");
+                }
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct GatedFs {
+        inner: RealFs,
+        gate: Arc<ReadGate>,
+        fail_write: Arc<AtomicBool>,
+    }
+
+    impl GatedFs {
+        fn new() -> (GatedFs, Arc<ReadGate>) {
+            let gate = ReadGate::new();
+            (
+                GatedFs {
+                    inner: RealFs,
+                    gate: Arc::clone(&gate),
+                    fail_write: Arc::new(AtomicBool::new(false)),
+                },
+                gate,
+            )
+        }
+
+        fn fail_writes(&self) {
+            self.fail_write.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct GatedFile {
+        inner: RealFile,
+        gate: Arc<ReadGate>,
+        fail_write: Arc<AtomicBool>,
+    }
+
+    impl FsFile for GatedFile {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+            self.gate.enter();
+            self.inner.read_at(buf, offset)
+        }
+
+        fn write_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()> {
+            if self.fail_write.load(Ordering::SeqCst) {
+                return Err(std::io::Error::other("injected write failure"));
+            }
+            self.inner.write_at(buf, offset)
+        }
+
+        fn allocate(&self, len: u64) -> std::io::Result<()> {
+            self.inner.allocate(len)
+        }
+
+        fn set_len(&self, len: u64) -> std::io::Result<()> {
+            self.inner.set_len(len)
+        }
+
+        fn sync_data(&self) -> std::io::Result<()> {
+            self.inner.sync_data()
+        }
+
+        fn size(&self) -> std::io::Result<u64> {
+            self.inner.size()
+        }
+    }
+
+    impl Fs for GatedFs {
+        type File = GatedFile;
+
+        fn create(&self, path: &Path) -> std::io::Result<GatedFile> {
+            self.inner.create(path).map(|inner| GatedFile {
+                inner,
+                gate: Arc::clone(&self.gate),
+                fail_write: Arc::clone(&self.fail_write),
+            })
+        }
+
+        fn open(&self, path: &Path) -> std::io::Result<GatedFile> {
+            self.inner.open(path).map(|inner| GatedFile {
+                inner,
+                gate: Arc::clone(&self.gate),
+                fail_write: Arc::clone(&self.fail_write),
+            })
+        }
+
+        fn exists(&self, path: &Path) -> bool {
+            self.inner.exists(path)
+        }
+
+        fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+            self.inner.sync_dir(dir)
+        }
+
+        fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            self.inner.rename(from, to)
+        }
+
+        fn remove(&self, path: &Path) -> std::io::Result<()> {
+            self.inner.remove(path)
+        }
+
+        fn list(&self, dir: &Path) -> std::io::Result<Vec<String>> {
+            self.inner.list(dir)
+        }
+
+        fn statfs(&self, path: &Path) -> std::io::Result<FsStat> {
+            self.inner.statfs(path)
+        }
+    }
+
+    #[derive(Clone)]
+    struct ReadCounterFs {
+        inner: RealFs,
+        enabled: Arc<AtomicBool>,
+        reads: Arc<AtomicU64>,
+    }
+
+    impl ReadCounterFs {
+        fn new() -> ReadCounterFs {
+            ReadCounterFs {
+                inner: RealFs,
+                enabled: Arc::new(AtomicBool::new(false)),
+                reads: Arc::new(AtomicU64::new(0)),
+            }
+        }
+
+        fn enable(&self) {
+            self.enabled.store(true, Ordering::SeqCst);
+        }
+
+        fn reads(&self) -> u64 {
+            self.reads.load(Ordering::SeqCst)
+        }
+    }
+
+    struct CountedFile {
+        inner: RealFile,
+        enabled: Arc<AtomicBool>,
+        reads: Arc<AtomicU64>,
+    }
+
+    impl FsFile for CountedFile {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+            if self.enabled.load(Ordering::SeqCst) {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.read_at(buf, offset)
+        }
+
+        fn write_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()> {
+            self.inner.write_at(buf, offset)
+        }
+
+        fn allocate(&self, len: u64) -> std::io::Result<()> {
+            self.inner.allocate(len)
+        }
+
+        fn set_len(&self, len: u64) -> std::io::Result<()> {
+            self.inner.set_len(len)
+        }
+
+        fn sync_data(&self) -> std::io::Result<()> {
+            self.inner.sync_data()
+        }
+
+        fn size(&self) -> std::io::Result<u64> {
+            self.inner.size()
+        }
+    }
+
+    impl Fs for ReadCounterFs {
+        type File = CountedFile;
+
+        fn create(&self, path: &Path) -> std::io::Result<CountedFile> {
+            self.inner.create(path).map(|inner| CountedFile {
+                inner,
+                enabled: Arc::clone(&self.enabled),
+                reads: Arc::clone(&self.reads),
+            })
+        }
+
+        fn open(&self, path: &Path) -> std::io::Result<CountedFile> {
+            self.inner.open(path).map(|inner| CountedFile {
+                inner,
+                enabled: Arc::clone(&self.enabled),
+                reads: Arc::clone(&self.reads),
+            })
+        }
+
+        fn exists(&self, path: &Path) -> bool {
+            self.inner.exists(path)
+        }
+
+        fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+            self.inner.sync_dir(dir)
+        }
+
+        fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            self.inner.rename(from, to)
+        }
+
+        fn remove(&self, path: &Path) -> std::io::Result<()> {
+            self.inner.remove(path)
+        }
+
+        fn list(&self, dir: &Path) -> std::io::Result<Vec<String>> {
+            self.inner.list(dir)
+        }
+
+        fn statfs(&self, path: &Path) -> std::io::Result<FsStat> {
+            self.inner.statfs(path)
+        }
+    }
+
     #[test]
     fn parquet_files_many_stats_each_path_once() {
         let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
@@ -6870,11 +8114,7 @@ mod tests {
                 0,
                 u64::MAX,
                 None,
-                Some(WalkCursor {
-                    walk: 9999,
-                    slot: next.slot,
-                    at: next.at,
-                }),
+                Some(WalkCursor { walk: 9999, ..next }),
                 1,
             ))
             .expect("candidates");
@@ -6953,6 +8193,125 @@ mod tests {
         let starts: Vec<Address> = found.runs.iter().map(|l| l.start).collect();
         assert_eq!(starts, [third]);
         assert_eq!(found.next, None);
+    }
+
+    #[test]
+    fn a_rebuilt_walk_resumes_by_message_id_when_its_run_was_dropped() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (rt, mut engine) = opened(tmp.path());
+        let first_id = MessageId::new(1_000, 1, 0).expect("id");
+        let second_id = MessageId::new(2_000, 1, 0).expect("id");
+        let first = install(
+            &mut engine,
+            tmp.path(),
+            "s",
+            SegmentId {
+                incarnation: 1,
+                seq: 10,
+            },
+            first_id,
+            1,
+            0,
+        );
+        let second = install(
+            &mut engine,
+            tmp.path(),
+            "s",
+            SegmentId {
+                incarnation: 1,
+                seq: 1,
+            },
+            second_id,
+            1,
+            0,
+        );
+        let one = rt
+            .block_on(engine.candidates(vec!["s".to_owned()], 0, u64::MAX, None, None, 1))
+            .expect("candidates");
+        assert_eq!(one.runs.len(), 1);
+        assert_eq!(one.runs[0].start, first);
+        let next = one.next.expect("a cursor");
+        assert_eq!(next.id, first_id);
+        engine.core.drop_run(first);
+        engine.index.remove(first);
+        let two = rt
+            .block_on(engine.candidates(
+                vec!["s".to_owned()],
+                0,
+                u64::MAX,
+                None,
+                Some(WalkCursor { walk: 9999, ..next }),
+                1,
+            ))
+            .expect("candidates");
+        assert_eq!(two.runs.len(), 1);
+        assert_eq!(two.runs[0].start, second);
+        assert_eq!(two.next, None);
+    }
+
+    #[test]
+    fn an_uncovered_run_is_not_reported_again_on_the_next_batch() {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&scratch).expect("scratch dir");
+        let tmp = tempfile::TempDir::new_in(&scratch).expect("temp dir");
+        let (rt, mut engine) = opened(tmp.path());
+        let first = install(
+            &mut engine,
+            tmp.path(),
+            "s",
+            SegmentId {
+                incarnation: 1,
+                seq: 1,
+            },
+            MessageId::new(1_000, 1, 0).expect("id"),
+            1,
+            0,
+        );
+        let second = install(
+            &mut engine,
+            tmp.path(),
+            "s",
+            SegmentId {
+                incarnation: 1,
+                seq: 2,
+            },
+            MessageId::new(2_000, 1, 0).expect("id"),
+            1,
+            0,
+        );
+        let third = install(
+            &mut engine,
+            tmp.path(),
+            "s",
+            SegmentId {
+                incarnation: 1,
+                seq: 3,
+            },
+            MessageId::new(3_000, 1, 0).expect("id"),
+            1,
+            0,
+        );
+        engine.index.remove(second);
+        let one = rt
+            .block_on(engine.candidates(vec!["s".to_owned()], 0, u64::MAX, None, None, 1))
+            .expect("candidates");
+        assert_eq!(one.runs.len(), 1);
+        assert_eq!(one.runs[0].start, first);
+        assert_eq!(one.uncovered, vec![second.segment]);
+        assert!(one.next.is_some());
+        let two = rt
+            .block_on(engine.candidates(vec!["s".to_owned()], 0, u64::MAX, None, one.next, 1))
+            .expect("candidates");
+        assert_eq!(two.runs.len(), 1);
+        assert_eq!(two.runs[0].start, third);
+        assert!(
+            two.uncovered.is_empty(),
+            "the second segment was already reported: {:?}",
+            two.uncovered
+        );
+        assert!(two.next.is_none());
     }
 
     #[test]

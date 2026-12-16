@@ -645,6 +645,42 @@ async fn patch_stores_push_and_token_but_never_echoes_the_token() {
 }
 
 #[tokio::test]
+async fn patch_refuses_a_push_url_or_token_over_the_record_limit() {
+    let (_dir, node) = boot().await;
+    put(&node, "g", r#"{"from":"-1d"}"#).await;
+    call(node.post("/s/s", "1")).await;
+    let pushed = patch(&node, "g", r#"{"push":"https://example.com/hook"}"#).await;
+    assert_eq!(pushed.status, StatusCode::OK, "{}", pushed.body);
+    let long_token = patch(&node, "g", &json!({"token": "a".repeat(65536)}).to_string()).await;
+    refused(&long_token, StatusCode::BAD_REQUEST);
+    let next = long_token.body["next"].as_str().expect("next");
+    assert!(next.contains("65535"), "{next}");
+    let shown = stats(&node, "g").await;
+    assert_eq!(shown.body["push"], json!("https://example.com/hook"));
+    assert_eq!(shown.body["token"], json!(false));
+    let long_url = format!("https://{}.example.com/hook", "a".repeat(65536));
+    let refused_url = patch(&node, "g", &json!({"push": long_url}).to_string()).await;
+    refused(&refused_url, StatusCode::BAD_REQUEST);
+    let next = refused_url.body["next"].as_str().expect("next");
+    assert!(next.contains("65535"), "{next}");
+    let shown = stats(&node, "g").await;
+    assert_eq!(shown.body["push"], json!("https://example.com/hook"));
+    let boundary = patch(&node, "g", &json!({"token": "a".repeat(65535)}).to_string()).await;
+    assert_eq!(boundary.status, StatusCode::OK, "{}", boundary.body);
+    assert_eq!(boundary.body["token"], json!(true));
+    let stored = node
+        .handle
+        .config("g".to_owned())
+        .await
+        .expect("config")
+        .expect("a stored config");
+    let push = stored.push.expect("a push target");
+    assert_eq!(push.url, "https://example.com/hook");
+    assert_eq!(push.token, Some("a".repeat(65535)));
+    node.stop().await;
+}
+
+#[tokio::test]
 async fn patch_stores_a_secret_but_never_echoes_it() {
     let (_dir, node) = boot().await;
     put(&node, "g", r#"{"from":"-1d"}"#).await;

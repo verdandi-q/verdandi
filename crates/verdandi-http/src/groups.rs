@@ -18,7 +18,7 @@ use crate::auth::hidden_group;
 use crate::error::{ErrorBody, Fail, NAMES};
 use crate::publish::{read, time_ms};
 use crate::{Node, ready};
-use verdandi_store::engine::{DRAIN_S, Handle};
+use verdandi_store::engine::{CONFIG_STRING_MAX, DRAIN_S, Handle};
 
 const PUT_BODY: &str = r#"send {"from": time, "-7d", "now" or a message id} to replay, or {"redrive": "dead"} to deliver dead letters again"#;
 
@@ -34,6 +34,8 @@ const TOKEN_NEXT: &str =
     r#"give push and token together: {"push": "https://example.com/hook", "token": "s3cret"}"#;
 
 const SECRET_NEXT: &str = r#"give a secret with a push target, as 1 to 256 bytes: {"push": "https://example.com/hook", "secret": "s3cret"}"#;
+
+const CONFIG_TOO_LONG_NEXT: &str = "push and token are at most 65535 bytes";
 
 #[derive(Deserialize, ToSchema)]
 #[schema(as = GroupPatch)]
@@ -261,6 +263,19 @@ pub async fn patch(
     });
     if let Some(Some(text)) = &request.filter {
         Filter::parse(text).map_err(|e| Fail::bad(e.message(), FILTER_GRAMMAR))?;
+    }
+    let too_long = request
+        .push
+        .as_ref()
+        .and_then(Option::as_ref)
+        .is_some_and(|url| url.len() > CONFIG_STRING_MAX)
+        || request
+            .token
+            .as_ref()
+            .and_then(Option::as_ref)
+            .is_some_and(|token| token.len() > CONFIG_STRING_MAX);
+    if too_long {
+        return Err(Fail::bad("push or token is too long", CONFIG_TOO_LONG_NEXT));
     }
     if let Some(Some(url)) = &request.push {
         let (host, port) = push_host(url).ok_or_else(|| {

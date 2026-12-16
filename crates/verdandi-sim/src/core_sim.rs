@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
 
@@ -9,8 +10,8 @@ use verdandi_core::ids::{Address, MessageId, SegmentId};
 use verdandi_core::lease::{Bury, Nack, Receipt, Settle, SettleError};
 use verdandi_core::retention::RETAIN_MS;
 use verdandi_core::{
-    Action, Core, DeadCopy, Generation, MAX_FAILURES, PROVISIONAL_MS, Reason, Record, Timing,
-    WaiterId, nth_id,
+    Action, Config, Core, DeadCopy, Generation, MAX_FAILURES, PROVISIONAL_MS, Push, Reason, Record,
+    Timing, WaiterId, nth_id,
 };
 
 const INC: u64 = 0x5eed;
@@ -25,6 +26,18 @@ type Key = (String, Generation, Address);
 
 fn origin(stream: &str) -> &str {
     stream.find(".dead.").map_or(stream, |i| &stream[..i])
+}
+
+fn config_values(group: &str, counter: u32, incarnation: u64) -> (Option<String>, Option<Push>) {
+    let filter = (!counter.is_multiple_of(3)).then(|| format!("{group}.f{}", counter % 5));
+    let push = (!(u64::from(counter) + incarnation).is_multiple_of(3)).then(|| Push {
+        url: format!("https://push.example/{group}/{}", incarnation % 5),
+        token: (counter % 2 == 1).then(|| format!("token-{counter}-{incarnation}")),
+        secret: incarnation
+            .is_multiple_of(2)
+            .then(|| format!("secret-{counter}-{incarnation}")),
+    });
+    (filter, push)
 }
 
 fn glob(pattern: &[u8], text: &[u8]) -> bool {
@@ -87,6 +100,10 @@ struct Sim {
     reserved: BTreeMap<String, u64>,
     forgetting: BTreeSet<String>,
     tombstones: BTreeMap<String, MessageId>,
+    configs: BTreeMap<String, (u32, u64, Config)>,
+    config_count: u64,
+    dead_refused: u64,
+    merges: [u64; 6],
     restarts: u64,
     handed: u64,
     fifth: u64,
@@ -128,6 +145,10 @@ impl Sim {
             reserved: BTreeMap::new(),
             forgetting: BTreeSet::new(),
             tombstones: BTreeMap::new(),
+            configs: BTreeMap::new(),
+            config_count: 0,
+            dead_refused: 0,
+            merges: [0; 6],
             restarts: 0,
             handed: 0,
             fifth: 0,
@@ -157,6 +178,15 @@ impl Sim {
         let id = MessageId::new(self.last_ms, INC, self.counter).unwrap();
         self.counter += count as u16;
         (at, id)
+    }
+
+    fn next_id(&self) -> MessageId {
+        let (ms, counter) = if self.now > self.last_ms {
+            (self.now, 0)
+        } else {
+            (self.last_ms, self.counter)
+        };
+        MessageId::new(ms, INC, counter).unwrap()
     }
 
     fn publish(&mut self) {
@@ -343,6 +373,44 @@ impl Sim {
                 "I12: the fold and the live core hold {segment:?} differently"
             );
         }
+        for group in GROUPS {
+            assert_eq!(
+                self.core.config(group),
+                folded.config(group),
+                "I12: the fold and the live core hold the config of {group} differently"
+            );
+        }
+        assert_eq!(
+            self.core.push_targets(),
+            folded.push_targets(),
+            "I12: the fold and the live core list push targets differently"
+        );
+    }
+
+    fn expected_config(&self, group: &str) -> Option<&Config> {
+        self.configs.get(group).map(|(_, _, config)| config)
+    }
+
+    fn expected_push_targets(&self) -> Vec<(String, Push)> {
+        self.configs
+            .iter()
+            .filter_map(|(group, (_, _, config))| Some((group.clone(), config.push.clone()?)))
+            .collect()
+    }
+
+    fn check_config(&self) {
+        for group in GROUPS {
+            assert_eq!(
+                self.core.config(group),
+                self.expected_config(group),
+                "I12: the config of {group} differs from the oracle"
+            );
+        }
+        assert_eq!(
+            self.core.push_targets(),
+            self.expected_push_targets(),
+            "I12: the push targets differ from the oracle"
+        );
     }
 
     fn held(&self, group: &str, generation: Generation, at: Address) -> bool {
@@ -460,6 +528,40 @@ impl Sim {
                 Action::Wake(waiter, _) => woken.push(waiter),
                 Action::Await { .. } => {}
                 Action::Dead(dead) => {
+                    if dead.reason == Reason::Dead {
+                        let since = self.next_id();
+                        if !self.core.dead_due(&dead, since) {
+                            self.dead_refused += 1;
+                            let mut restored = false;
+                            if let Some(lease) = self.leases.values_mut().find(|l| {
+                                l.group == dead.group
+                                    && l.generation == dead.generation
+                                    && l.settled.values().any(|a| *a == dead.address)
+                            }) && let Some(id) = lease
+                                .settled
+                                .iter()
+                                .find(|(_, at)| **at == dead.address)
+                                .map(|(id, _)| *id)
+                            {
+                                lease.settled.remove(&id);
+                                lease.open.insert(id, dead.address);
+                                restored = true;
+                            }
+                            assert!(
+                                restored,
+                                "bury refusal has no settled lease for {}/{:?} {:?}",
+                                dead.group, dead.generation, dead.address
+                            );
+                            let actions = self.core.abandon(
+                                &dead.group,
+                                dead.generation,
+                                &[dead.address],
+                                false,
+                            );
+                            self.handle(actions);
+                            continue;
+                        }
+                    }
                     self.check_dead(&dead);
                     self.pending.push(Action::Dead(dead));
                 }
@@ -856,6 +958,8 @@ impl Sim {
             lease.open.retain(|_, at| at.segment != segment);
             lease.settled.retain(|_, at| at.segment != segment);
         }
+        self.leases
+            .retain(|_, lease| !lease.open.is_empty() || !lease.settled.is_empty());
     }
 
     fn sync(&mut self) {
@@ -892,6 +996,7 @@ impl Sim {
         for (_, group, generation, selector) in marks {
             self.read(group, generation, selector);
         }
+        self.check_config();
     }
 
     fn read(&mut self, group: String, generation: Generation, selector: String) {
@@ -1025,7 +1130,32 @@ impl Sim {
                 self.adopt(group, *generation);
             }
             Record::ReadSet { .. } => {}
-            Record::Config { .. } => {}
+            Record::Config {
+                group,
+                counter,
+                incarnation,
+                filter,
+                push,
+            } => {
+                self.config_count += 1;
+                let (current_counter, current_incarnation) = self
+                    .configs
+                    .get(group)
+                    .map_or((0, 0), |(counter, incarnation, _)| (*counter, *incarnation));
+                if (*counter, *incarnation) > (current_counter, current_incarnation) {
+                    self.configs.insert(
+                        group.clone(),
+                        (
+                            *counter,
+                            *incarnation,
+                            Config {
+                                filter: filter.clone(),
+                                push: push.clone(),
+                            },
+                        ),
+                    );
+                }
+            }
         }
         self.log.push((record.clone(), self.now));
         let actions = self.core.apply(record, self.now);
@@ -1068,19 +1198,92 @@ impl Sim {
         let group = GROUPS[self.rng.random_range(0..GROUPS.len())];
         let selector = SELECTORS[self.rng.random_range(0..SELECTORS.len())];
         match self.rng.random_range(0..100) {
-            0..20 => self.publish(),
-            20..40 => {
+            0..18 => self.publish(),
+            18..38 => {
                 let wait = self.rng.random_bool(0.3);
                 self.take(group, selector, wait);
             }
-            40..57 => self.settle(),
-            57..68 => {
+            38..55 => self.settle(),
+            55..66 => {
                 self.sync();
                 self.check_holders();
             }
-            68..80 => {
+            66..78 => {
                 let by = self.rng.random_range(1..3_000);
                 self.advance(by);
+            }
+            78..80 => {
+                self.sync();
+                let group = GROUPS[self.rng.random_range(0..GROUPS.len())];
+                if self.rng.random_bool(0.5) {
+                    let incarnation = INC + self.restarts;
+                    if self.generation.contains_key(group) {
+                        let best = self.configs.get(group).map_or(0, |(counter, ..)| *counter);
+                        let counter = best.saturating_add(1);
+                        let (filter, push) = config_values(group, counter, incarnation);
+                        let expected = Record::Config {
+                            group: group.to_owned(),
+                            counter,
+                            incarnation,
+                            filter: filter.clone(),
+                            push: push.clone(),
+                        };
+                        let record = self.core.configure(group, filter, push);
+                        assert_eq!(record, Some(expected), "configure of {group}");
+                        if let Some(record) = record {
+                            self.pending.push(Action::Write(record));
+                        }
+                    } else {
+                        let (filter, push) = config_values(group, 1, incarnation);
+                        assert!(
+                            self.core.configure(group, filter, push).is_none(),
+                            "configure of a missing generation for {group}"
+                        );
+                    }
+                } else {
+                    let (best_counter, best_incarnation) = self
+                        .configs
+                        .get(group)
+                        .map_or((0, 0), |(counter, incarnation, _)| (*counter, *incarnation));
+                    let (counter, incarnation) = match self.rng.random_range(0..6) {
+                        0 => (best_counter.saturating_add(1), best_incarnation),
+                        1 => (
+                            best_counter.saturating_add(1),
+                            best_incarnation.saturating_sub(1),
+                        ),
+                        2 => (best_counter, best_incarnation.saturating_add(1)),
+                        3 => (best_counter, best_incarnation.saturating_sub(1)),
+                        4 => (
+                            best_counter.saturating_sub(1),
+                            best_incarnation.saturating_add(1),
+                        ),
+                        _ => (best_counter, best_incarnation),
+                    };
+                    let counter = counter.max(1);
+                    let relation = match (
+                        counter.cmp(&best_counter),
+                        incarnation.cmp(&best_incarnation),
+                    ) {
+                        (Ordering::Greater, Ordering::Equal) => Some(0),
+                        (Ordering::Greater, Ordering::Less) => Some(1),
+                        (Ordering::Equal, Ordering::Greater) => Some(2),
+                        (Ordering::Equal, Ordering::Less) => Some(3),
+                        (Ordering::Less, Ordering::Greater) => Some(4),
+                        (Ordering::Equal, Ordering::Equal) => Some(5),
+                        _ => None,
+                    };
+                    if let Some(relation) = relation {
+                        self.merges[relation] += 1;
+                    }
+                    let (filter, push) = config_values(group, counter, incarnation);
+                    self.pending.push(Action::Write(Record::Config {
+                        group: group.to_owned(),
+                        counter,
+                        incarnation,
+                        filter,
+                        push,
+                    }));
+                }
             }
             80..83 => self.release(),
             83..84 => self.replay(group),
@@ -1222,6 +1425,9 @@ fn run(seed: u64) -> Sim {
 fn core_sim_hand_out_and_settle_keep_the_rules_over_100_seeds() {
     let (mut handed, mut dead, mut fifth, mut restarts) = (0, 0, 0, 0);
     let (mut lost, mut dropped, mut forgets) = (0, 0, 0);
+    let mut configs = 0;
+    let mut dead_refused = 0;
+    let mut merges = [0u64; 6];
     for seed in 0..SEEDS {
         let sim = run(seed);
         handed += sim.handed;
@@ -1231,9 +1437,15 @@ fn core_sim_hand_out_and_settle_keep_the_rules_over_100_seeds() {
         lost += sim.lost;
         dropped += sim.dropped;
         forgets += sim.forgets;
+        configs += sim.config_count;
+        dead_refused += sim.dead_refused;
+        for (total, count) in merges.iter_mut().zip(sim.merges) {
+            *total += count;
+        }
     }
     println!(
-        "core_sim seeds={SEEDS} handed={handed} dead={dead} fifth={fifth} restarts={restarts} lost={lost} dropped={dropped} forgets={forgets}"
+        "core_sim seeds={SEEDS} handed={handed} dead={dead} fifth={fifth} restarts={restarts} lost={lost} dropped={dropped} forgets={forgets} configs={configs} dead_refused={dead_refused} merge_higher_same={} merge_higher_lower={} merge_same_higher={} merge_same_lower={} merge_lower_higher={} merge_same_pair={}",
+        merges[0], merges[1], merges[2], merges[3], merges[4], merges[5]
     );
     assert!(handed > 1_000, "the sim hands out too little: {handed}");
     assert!(dead > 50, "the sim makes too few dead copies: {dead}");
@@ -1248,4 +1460,18 @@ fn core_sim_hand_out_and_settle_keep_the_rules_over_100_seeds() {
         forgets > 10,
         "the sim makes too few provisional forgets: {forgets}"
     );
+    assert!(
+        configs > 100,
+        "the sim applies too few config records: {configs}"
+    );
+    assert!(
+        dead_refused > 0,
+        "the store gate refuses too few dead copies: {dead_refused}"
+    );
+    for (relation, count) in merges.into_iter().enumerate() {
+        assert!(
+            count > 0,
+            "the sim never makes merge relation {relation}: {count}"
+        );
+    }
 }
